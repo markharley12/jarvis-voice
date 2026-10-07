@@ -55,6 +55,7 @@ class JarvisService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var usedHeadset = false
     @Volatile private var routedV06 = false
+    @Volatile private var micWatch = true
     private var vad: SileroVad? = null
     private var scoWatch: BroadcastReceiver? = null
     private val main = Handler(Looper.getMainLooper())
@@ -118,6 +119,7 @@ class JarvisService : Service() {
         JarvisCall.onRoute = { change -> s.log("call-route", mapOf("change" to change)) }
         s.log("app-mic", mapOf("headset" to usedHeadset, "sdk" to Build.VERSION.SDK_INT, "model" to Build.MODEL,
             "vad" to (vad != null), "vadError" to (vadError ?: ""), "version" to VERSION) + notes)
+        micWatch = prefs.micWatch
         micThread = Thread({ micLoop(s) }, "jarvis-mic").apply { start() }
     }
 
@@ -210,7 +212,7 @@ class JarvisService : Service() {
                             if (restarts > 0) { s.log("mic-back", mapOf("restarts" to restarts)); restarts = 0; Bus.status("Listening") }
                             dead = 0
                         }
-                        if (dead == DEAD_FRAMES) {
+                        if (dead == DEAD_FRAMES && micWatch) {
                             val notes = micNotes(rec)
                             s.log("mic-dead", notes)
                             if (System.currentTimeMillis() - lastRestart > 30_000) {

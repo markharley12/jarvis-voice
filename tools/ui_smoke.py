@@ -33,7 +33,7 @@ This does, on a real Android system image:
 Screenshots of each step go to ~/.cache/jarvis-voice-tests/ui/.
 
 Needs the Android SDK with an emulator and the system image below, and KVM.
-The server comes from $VOICE_AGENT_SERVER (default: the notes-repo copy),
+The server comes from $VOICE_AGENT_SERVER (default: server/ in this repo),
 started on a spare port with a temp state dir -- never the live one. The
 device reaches it through `adb reverse` (USB, or the emulator's link) as
 127.0.0.1:<port>, so no network setup is needed on either.
@@ -60,7 +60,7 @@ PKG = "app.jarvisvoice"
 APK = os.path.join(REPO, "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk")
 SERVER = os.environ.get("VOICE_AGENT_SERVER", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server", "voice_agent_server.py"))
 # Claude is faked: a typed message on the emulator must never start a real turn.
-FAKE_CLAUDE = os.path.join(os.path.dirname(SERVER), "tests", "voice_agent", "fake_claude.py")
+FAKE_CLAUDE = os.path.join(REPO, "tests", "server", "fake_claude.py")
 SHOTS = os.path.join(HOME, ".cache", "jarvis-voice-tests", "ui")
 
 

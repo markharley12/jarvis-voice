@@ -60,9 +60,28 @@ def main():
                 before = json.loads(line)["totalCostUSD"]
     total = round(before + TURN_COST, 6)
     reply = "Hello from the fake."
+    ask, if_yes, if_no = None, None, None
+    # tools/screenshots.py: scripted, believable replies, picked by a phrase in the message.
+    if os.environ.get("FAKE_CLAUDE_SCRIPT"):
+        with open(os.environ["FAKE_CLAUDE_SCRIPT"]) as fh:
+            for row in json.load(fh):
+                if row["match"].lower() in str(message.get("content")).lower():
+                    reply, ask, command = row["reply"], row.get("ask"), row.get("command", "true")
+                    if_yes, if_no = row.get("yes", reply), row.get("no", "Okay, I won't.")
+                    break
     if "slow" in str(message.get("content")):
         time.sleep(3)
-    if "ask me" in str(message.get("content")):
+    if ask:
+        sys.stdout.write(json.dumps({"type": "control_request", "request_id": "perm1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash",
+            "input": {"command": command, "description": ask}}}) + "\n")
+        sys.stdout.flush()
+        for line in sys.stdin:
+            j = json.loads(line)
+            if j.get("type") == "control_response":
+                reply = if_yes if j["response"]["response"].get("behavior") == "allow" else if_no
+                break
+    elif "ask me" in str(message.get("content")):
         # A permission request, the way Claude Code sends one under
         # --permission-prompt-tool stdio; the server asks on the phone and
         # writes the answer back on stdin as a control_response.

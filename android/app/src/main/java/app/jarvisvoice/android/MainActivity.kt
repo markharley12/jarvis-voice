@@ -65,6 +65,8 @@ class Prefs(ctx: Context) {
         set(v) = p.edit().putBoolean("askedOverlay", v).apply()
     /** Tests only (set by tools/ui_smoke.py): place the call even with no headset, as on the emulator. */
     val callTest: Boolean get() = p.getBoolean("callTest", false)
+    /** Tests only (set by tools/screenshots.py): no dead-mic check, as the emulator's mic is always silent. */
+    val micWatch: Boolean get() = p.getBoolean("micWatch", true)
 }
 
 /**

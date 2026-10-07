@@ -14,6 +14,14 @@ phone (Android app or web page)                  your computer (the server)
   "yes"/"no" to a question  -------------------->  permission answer
 ```
 
+<p align="center">
+  <img src="docs/screenshots/conversation.png" width="19%" alt="A conversation: a question and its spoken answer">
+  <img src="docs/screenshots/question.png" width="19%" alt="Claude asks before running a command, with Yes and No buttons">
+  <img src="docs/screenshots/commands.png" width="19%" alt="The voice commands Jarvis handles itself">
+  <img src="docs/screenshots/chats.png" width="19%" alt="Chats: carry on an earlier conversation">
+  <img src="docs/screenshots/settings.png" width="19%" alt="Settings">
+</p>
+
 The phone and the computer talk over a private network (built and used with
 [Tailscale](https://tailscale.com)). The server binds `127.0.0.1` only and is
 reached through `tailscale serve`, so nothing is exposed to the internet, and
@@ -161,6 +169,10 @@ tools/integration.sh                         # app core against a real server, i
 
 ```bash
 python3 tools/ui_smoke.py                    # the real app on a phone or emulator, driven like a person would
+```
+
+```bash
+python3 tools/screenshots.py                 # the README's screenshots, from the emulator with a scripted chat
 ```
 
 Claude is always faked in tests (`tests/server/fake_claude.py`), so no test
