@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""Regression tests for the voice agent (Jarvis). Run before and after any change.
+
+    ~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py
+    ... test_voice_agent.py --fast          # skip the headless-browser scenarios
+    ... test_voice_agent.py -k wake         # only tests whose name contains "wake"
+
+Why this exists (24 Sep 2026): several fixes that day each worked, and each
+was found by a phone test that happened after it had shipped. Every test
+below replays a real failure, named in its docstring, so a later change
+can't quietly bring one back.
+
+Three layers, cheapest first:
+  1. logic      -- the yes/no classifier and the permission rules, imported directly
+  2. server     -- a throwaway server on a spare port and a temp state dir:
+                   HTTP guards, and /api/wake fed piper-spoken audio
+  3. browser    -- headless Chrome with a fake mic playing a wav, driving the
+                   real page (browser_scenario.cjs). /api/turn is faked there,
+                   so Claude never runs and nothing costs a turn.
+
+Test audio is spoken by piper and cached in ~/.cache/voice-agent-tests (it's
+deterministic, so it is made once). Needs: the wakeword venv (numpy, scipy,
+openwakeword), piper, node, and Google Chrome with playwright-core.
+Nothing here touches the live service, its state or its session.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+import wave
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")
+SERVER = os.path.join(SCRIPTS, "voice_agent_server.py")
+WORKER = os.path.join(SCRIPTS, "wake_word_worker.py")
+# A throwaway working folder, set before the import so the test process and
+# the test servers it starts agree on it. Scripts/ stands for a deployment
+# that keeps its own scripts in the working folder, asked about like .claude/.
+os.environ["VOICE_AGENT_WORKDIR"] = tempfile.mkdtemp(prefix="voice-test-work-")
+os.environ["VOICE_AGENT_ASK_DIRS"] = "Scripts,.claude"
+os.environ["VOICE_AGENT_USER"] = "Sam"
+SCENARIO = os.path.join(HERE, "browser_scenario.cjs")
+FAKE_CLAUDE = os.path.join(HERE, "fake_claude.py")
+HOME = os.path.expanduser("~")
+PIPER = os.environ.get("PIPER", os.path.join(HOME, ".local", "piper", "piper"))
+VOICE = os.environ.get("PIPER_VOICE", os.path.join(HOME, ".local", "piper-voices", "en_GB-alan-medium.onnx"))
+CACHE = os.environ.get("VOICE_TEST_CACHE", os.path.join(HOME, ".cache", "voice-agent-tests"))
+
+sys.path.insert(0, SCRIPTS)
+import voice_agent_server as vas            # noqa: E402  (the logic layer imports it)
+
+PHRASES = {
+    "hey_jarvis": "Hey Jarvis.",
+    "weather": "Hey, what's the weather like this afternoon?",
+    "git": "Can you check the git status of the notes repo for me please?",
+    "chicken": "I'll have the chicken and a glass of water, thanks.",
+    "jam": "Jar of jam, service is on, have this.",
+}
+
+
+# ---------------------------------------------------------------- audio fixtures
+def np():
+    import numpy
+    return numpy
+
+
+def speech(key):
+    """A phrase spoken by piper, as float samples at 48 kHz, silence trimmed."""
+    n = np()
+    from scipy.signal import resample_poly
+    os.makedirs(CACHE, exist_ok=True)
+    raw = os.path.join(CACHE, key + ".raw.wav")
+    if not os.path.exists(raw):
+        subprocess.run([PIPER, "-m", VOICE, "-f", raw], input=PHRASES[key].encode(),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with wave.open(raw) as w:
+        x = n.frombuffer(w.readframes(w.getnframes()), n.int16).astype(float)
+        rate = w.getframerate()
+    y = resample_poly(x, 48000, rate)
+    idx = n.where(n.abs(y) > 200)[0]
+    return y[idx[0]:idx[-1]]
+
+
+def noise(seconds, seed=0):
+    return np().random.default_rng(seed).normal(0, 30, int(48000 * seconds))
+
+
+def write_wav(name, parts, rate=48000):
+    """Concatenate parts (float arrays at 48 kHz) into a wav; resample if rate != 48k."""
+    n = np()
+    z = n.concatenate(parts)
+    if rate != 48000:
+        from scipy.signal import resample_poly
+        z = resample_poly(z, rate, 48000)
+    path = os.path.join(CACHE, name + ".wav")
+    with wave.open(path, "wb") as o:
+        o.setnchannels(1)
+        o.setsampwidth(2)
+        o.setframerate(rate)
+        o.writeframes(n.clip(z, -32768, 32767).astype(n.int16).tobytes())
+    return path
+
+
+def mic(name):
+    """The fake-microphone recordings the browser scenarios play."""
+    gap = lambda s: noise(s, seed=len(name))
+    talk = [speech("git"), gap(0.1), speech("chicken"), gap(0.1), speech("weather")]
+    if name == "wake-silence":        # "Hey Jarvis", then nothing
+        parts = [gap(3), speech("hey_jarvis"), gap(20)]
+    elif name == "wake-talk-on":      # "Hey Jarvis" and straight on talking, no pause
+        parts = [gap(3), speech("hey_jarvis"), gap(0.15)] + talk + [gap(15)]
+    elif name == "no-wake":           # ordinary speech, including a near miss
+        parts = [gap(2)] + talk + [gap(0.5), speech("jam"), gap(8)]
+    elif name == "talk":              # plain speech for push-to-talk
+        parts = [gap(1)] + talk + [gap(10)]
+    else:
+        raise KeyError(name)
+    return write_wav("mic-" + name, parts)
+
+
+def pcm16k(key, pad=True):
+    """A phrase as 16 kHz 16-bit PCM bytes, as the phone sends to /api/wake."""
+    n = np()
+    parts = ([noise(0.5)] if pad else []) + [speech(key)] + ([noise(1)] if pad else [])
+    path = write_wav("pcm-" + key, parts, rate=16000)
+    with wave.open(path) as w:
+        return w.readframes(w.getnframes())
+
+
+# ---------------------------------------------------------------- test server
+class TestServer:
+    def __init__(self):
+        self.state = tempfile.mkdtemp(prefix="voice-test-state-")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.log_path = os.path.join(self.state, "server.log")
+        # Claude is faked (fake_claude.py), so no test can ever start a real
+        # turn; its transcripts go to a temp projects folder, and "Default"
+        # reads a temp copy of the desk settings.
+        self.projects = os.path.join(self.state, "projects")
+        self.fake_log = os.path.join(self.state, "fake-claude.jsonl")
+        desk = os.path.join(self.state, "desk-settings.json")
+        with open(desk, "w") as fh:
+            json.dump({"model": "opus[1m]", "effortLevel": "high"}, fh)
+        os.chmod(FAKE_CLAUDE, 0o755)
+        env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
+                   VOICE_AGENT_PROJECTS_DIR=self.projects, VOICE_AGENT_CLAUDE_SETTINGS=desk,
+                   FAKE_CLAUDE_LOG=self.fake_log)
+        self.proc = subprocess.Popen(["python3", SERVER, "--port", str(self.port)], env=env,
+                                     stdout=open(self.log_path, "w"), stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        self.base = "http://127.0.0.1:%d" % self.port
+        for _ in range(50):
+            try:
+                self.get("/voice/api/state")
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("test server didn't start:\n" + self.log())
+
+    def get(self, path):
+        return json.load(urllib.request.urlopen(self.base + path, timeout=10))
+
+    def post(self, path, data=b"", headers=None):
+        h = {"X-Voice-Agent": "1"}
+        h.update(headers or {})
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"null")
+            except ValueError:
+                return e.code, None
+
+    def get_private(self, path):
+        """A GET with the header the history endpoints need. Returns (code, body)."""
+        req = urllib.request.Request(self.base + path, headers={"X-Voice-Agent": "1"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def turns(self):
+        with open(os.path.join(self.state, "turns.jsonl")) as fh:
+            return [json.loads(l) for l in fh]
+
+    def fake_calls(self):
+        """What the fake claude was run with: argv and the message, one per turn."""
+        try:
+            with open(self.fake_log) as fh:
+                return [json.loads(l) for l in fh]
+        except OSError:
+            return []
+
+    def write_transcript(self, project, sid, entries):
+        folder = os.path.join(self.projects, project)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, sid + ".jsonl")
+        with open(path, "w") as fh:
+            for e in entries:
+                fh.write(json.dumps(e, separators=(",", ":")) + "\n")
+        return path
+
+    def log(self):
+        with open(self.log_path) as fh:
+            return fh.read()
+
+    def close(self):
+        try:
+            os.killpg(self.proc.pid, 15)     # the server and its wake worker
+        except OSError:
+            pass
+        self.proc.wait(timeout=5)
+        shutil.rmtree(self.state, ignore_errors=True)
+
+
+def stream_wake(srv, pcm, chunk=16000):
+    """Send PCM to /api/wake in 0.5s chunks, as the page does. Returns the replies."""
+    out = []
+    for i in range(0, len(pcm), chunk):
+        code, body = srv.post("/voice/api/wake", pcm[i:i + chunk],
+                              {"Content-Type": "audio/l16", "X-Wake-Reset": "1" if i == 0 else "0"})
+        assert code == 200, "HTTP %s" % code
+        out.append(body)
+    return out
+
+
+def playwright_core():
+    """$PLAYWRIGHT_CORE, else a global npm install (playwright-core itself, or
+    the copy inside @playwright/cli), else leave it to node."""
+    if os.environ.get("PLAYWRIGHT_CORE"):
+        return os.environ["PLAYWRIGHT_CORE"]
+    try:
+        root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "playwright-core"
+    for sub in ("playwright-core", os.path.join("@playwright", "cli", "node_modules", "playwright-core")):
+        if root and os.path.isdir(os.path.join(root, sub)):
+            return os.path.join(root, sub)
+    return "playwright-core"
+
+
+def browser(srv, mic_name, scenario):
+    r = subprocess.run(["node", SCENARIO, srv.base, mic(mic_name), scenario],
+                       capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, PLAYWRIGHT_CORE=playwright_core()))
+    lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
+    assert lines, "no result from browser_scenario.cjs:\n" + r.stdout + r.stderr
+    out = json.loads(lines[-1])
+    assert "fatal" not in out, out.get("fatal")
+    assert not out["errors"], "page errors: %s" % out["errors"]
+    return out
+
+
+def events(out, name):
+    return [e for e in out["events"] if e.get("event") == name]
+
+
+# ---------------------------------------------------------------- 1. logic
+def test_classify_yes_no():
+    """Only a short, clear yes approves; a no carries the user's words back (23 Sep)."""
+    for said in ("yes", "Yeah go ahead", "ok", "Sure."):
+        assert vas.classify(said)[1] == "yes", said
+    for said in ("no", "", "yes but don't", "no, use the other file", "wait",
+                 "yes yes yes this is a long sentence that is too long"):
+        assert vas.classify(said)[1] == "no", said
+    assert "use the other file" in vas.classify("no, use the other file")[0]["message"]
+
+
+def test_classify_not_an_answer():
+    """Words with no yes or no in them aren't an answer: on 24 Sep "This is a
+    continuation of the long test", said ~50s after a missed question, was filed
+    as "Not approved". Now it's "other", passed on as his message, and still
+    never runs the action."""
+    response, verdict = vas.classify("This is a continuation of the long test.")
+    assert verdict == "other", verdict
+    assert response["behavior"] == "deny"
+    assert "continuation of the long test" in response["message"]
+    assert "didn't answer" in response["message"]
+    for said in ("no", "no, use the other file", "stop"):
+        assert vas.classify(said)[1] == "no", said
+
+
+def test_permission_rules():
+    """Voice sessions: edits scoped to the working folder, ASK_DIRS asked,
+    every shell command asked, sudo / git push / rm -r refused. Until 24 Sep a
+    bare Edit allow let a voice session write anywhere in the home folder unasked."""
+    assert "Edit" not in vas.ALLOWED_TOOLS and "Write" not in vas.ALLOWED_TOOLS
+    for rule in vas.ALLOWED_TOOLS:
+        if rule.startswith(("Edit(", "Write(")):
+            assert vas.REPO in rule, rule
+    for need in ("Bash", "WebFetch", "WebSearch"):
+        assert need in vas.ASK_RULES, need
+    for sub in ("/Scripts/**", "/.claude/**"):
+        for tool in ("Edit", "Write"):
+            assert any(r.startswith(tool + "(") and r.endswith(sub + ")") for r in vas.ASK_RULES), tool + sub
+    for bad in ("sudo", "git push", "rm -r", "rm -rf"):
+        assert "Bash(%s:*)" % bad in vas.DENY_RULES, bad
+    for gone in ("Task", "Artifact", "CronCreate", "SendMessage"):
+        assert gone in vas.DISALLOWED_TOOLS, gone
+
+
+def test_page_constants():
+    """Guards on numbers that were each set by a failure."""
+    page = vas.PAGE
+    assert "const n = 240000" in page, "keep-alive loop must stay 30s: at 5s the headset button never arrived (23 Sep)"
+    assert "Date.now() - lastAutoSend < 2000" in page, "a Send tap just after auto-send must not interrupt (24 Sep)"
+    assert "wake.floor" in page, "the recording must start from the wake listener's noise floor (24 Sep)"
+    assert "wakeStarting" in page, "a second 👂 tap while starting must be ignored (24 Sep)"
+    assert "requestPictureInPicture" in page, "the 🖼 floating window (screen-off experiment, 24 Sep)"
+    assert "question-reminder" in page and "❓ Yes or no?" in page, \
+        "a waiting question must repeat its beep and show in the floating window (24 Sep)"
+    assert "verdict === 'other'" in page, "the page must show a not-an-answer verdict (24 Sep)"
+
+
+def test_page_script_parses():
+    """The page's JavaScript is valid (a syntax error kills the whole page)."""
+    import re
+    js = re.search(r"<script>(.*)</script>", vas.PAGE, re.S).group(1)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+        fh.write(js)
+    try:
+        r = subprocess.run(["node", "--check", fh.name], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+    finally:
+        os.unlink(fh.name)
+
+
+def test_turn_command_model_and_effort():
+    """Default passes the desk's own model explicitly: a resumed chat otherwise
+    keeps the model it last ran with (model-config docs), so one message on
+    Sonnet would have stuck (30 Sep 2026). Effort is only passed when chosen."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump({"model": "opus[1m]", "effortLevel": "high"}, fh)
+    old = vas.CLAUDE_SETTINGS
+    vas.CLAUDE_SETTINGS = fh.name
+    try:
+        cmd = vas.turn_command({})
+        assert cmd[cmd.index("--model") + 1] == "opus[1m]", cmd
+        assert cmd[cmd.index("--effort") + 1] == "medium" and "--resume" not in cmd
+        cmd = vas.turn_command({"model": "sonnet", "effort": "low", "session_id": "abc"})
+        assert cmd[cmd.index("--model") + 1] == "sonnet"
+        assert cmd[cmd.index("--effort") + 1] == "low"
+        assert cmd[cmd.index("--resume") + 1] == "abc"
+        vas.CLAUDE_SETTINGS = fh.name + ".missing"
+        cmd = vas.turn_command({})
+        assert cmd[cmd.index("--model") + 1] == "default", "no desk setting: the account default"
+    finally:
+        vas.CLAUDE_SETTINGS = old
+        os.unlink(fh.name)
+    assert [m for m, _ in vas.MODELS] == ["", "opus", "sonnet", "fable", "haiku"]
+    assert [e for e, _ in vas.EFFORTS] == ["", "low", "medium", "high", "xhigh", "max"]
+
+
+def test_transcript_reading():
+    """The history shows what was said, not the machinery: tool calls and
+    results, thinking, subagents, meta lines and command output are left out;
+    a slash command shows as one line; the voice reminder put in front of a
+    desk chat's messages is hidden; a name given beats Claude's own title."""
+    lines = [
+        {"type": "user", "message": {"content": "What's on today?"}, "timestamp": "t1", "cwd": "/x"},
+        {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hmm"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Two things."}]}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "file"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Gym and groceries."}]}},
+        {"type": "user", "isMeta": True, "message": {"content": "meta"}},
+        {"type": "user", "isSidechain": True, "message": {"content": "subagent prompt"}},
+        {"type": "user", "message": {"content": "<local-command-caveat>Caveat: ...</local-command-caveat>"}},
+        {"type": "user", "message": {"content": "<command-name>/model</command-name>\n"
+                                                "<command-message>model</command-message>\n"
+                                                "<command-args>sonnet</command-args>"}},
+        {"type": "user", "message": {"content": "<local-command-stdout>Set model</local-command-stdout>"}},
+        {"type": "user", "message": {"content": vas.VOICE_REMINDER + "\n\nAnd tomorrow?"}},
+        {"type": "user", "isCompactSummary": True, "message": {"content": "summary..."}},
+        {"type": "custom-title", "customTitle": "Plans"},
+        {"type": "ai-title", "aiTitle": "Daily plans"},
+        {"type": "cost-state", "totalCostUSD": 1.5},
+        {"type": "assistant", "message": {"model": "claude-x", "content": [{"type": "text", "text": "Nothing yet."}],
+                                          "usage": {"input_tokens": 5, "cache_read_input_tokens": 100,
+                                                    "cache_creation_input_tokens": 20}}},
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        for l in lines:
+            fh.write(json.dumps(l, separators=(",", ":")) + "\n")
+    try:
+        got = [(m["who"], m["text"]) for m in vas.read_transcript(fh.name)]
+        assert got == [("you", "What's on today?"), ("claude", "Two things.\n\nGym and groceries."),
+                       ("tool", "/model sonnet"), ("you", "And tomorrow?"),
+                       ("tool", "(earlier conversation summarised)"), ("claude", "Nothing yet.")], got
+        meta = vas.session_meta(fh.name)
+        assert meta["title"] == "Plans", meta
+        assert meta["first"] == "What's on today?" and meta["prompts"] == 2, meta
+        assert meta["context"] == 125 and meta["cost"] == 1.5 and meta["model"] == "claude-x", meta
+    finally:
+        os.unlink(fh.name)
+
+
+# ---------------------------------------------------------------- 2. server
+def text_turn(srv, text):
+    """A typed turn, as the app's text box sends it. Returns the streamed events."""
+    req = urllib.request.Request(srv.base + "/voice/api/turn", data=json.dumps({"text": text}).encode(),
+                                 method="POST", headers={"X-Voice-Agent": "1",
+                                                         "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return [json.loads(l) for l in r.read().decode().splitlines() if l.strip()]
+
+
+def json_body(obj):
+    return json.dumps(obj).encode()
+
+
+def test_worker_scores_phrases():
+    """The detector alone: "Hey Jarvis" scores high, ordinary speech low."""
+    py = vas.WAKE_PYTHON
+    for key, want_hit in (("hey_jarvis", True), ("weather", False), ("jam", False)):
+        pcm16k(key)
+        path = os.path.join(CACHE, "pcm-%s.wav" % key)
+        r = subprocess.run([py, WORKER, "--file", path], capture_output=True, text=True, timeout=60)
+        score = json.loads(r.stdout.strip().splitlines()[-1])["score"]
+        assert (score >= 0.5) == want_hit, "%s scored %.3f" % (key, score)
+
+
+def test_http_guards(srv):
+    """POSTs need X-Voice-Agent (stops another web page driving the agent)."""
+    req = urllib.request.Request(srv.base + "/voice/api/wake", data=b"xx", method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("POST without the header was accepted")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, e.code
+    code, _ = srv.post("/voice/api/wake", b"\0" * (vas.MAX_WAKE_BYTES + 2), {"Content-Type": "audio/l16"})
+    assert code == 413, code
+    state = srv.get("/voice/api/state")
+    assert state["wake"] is True and state["busy"] is False
+
+
+def test_wake_endpoint_hits_once(srv):
+    """One "Hey Jarvis" is exactly one hit, sent in 0.5s chunks as the page does."""
+    time.sleep(vas.WAKE_COOLDOWN)
+    replies = stream_wake(srv, pcm16k("hey_jarvis"))
+    assert sum(r["hit"] for r in replies) == 1, replies
+
+
+def test_wake_endpoint_ignores_speech(srv):
+    """Ordinary sentences, including the near miss "Jar of jam", never hit."""
+    for key in ("weather", "git", "chicken", "jam"):
+        replies = stream_wake(srv, pcm16k(key))
+        assert not any(r["hit"] for r in replies), (key, replies)
+
+
+def test_wake_empty_warmup(srv):
+    """The page's warm-up call (an empty body) is accepted: 5 chunks were dropped
+    while the model loaded on the first phone test (24 Sep)."""
+    code, body = srv.post("/voice/api/wake", b"", {"Content-Type": "audio/l16", "X-Wake-Reset": "1"})
+    assert code == 200 and body["hit"] is False, (code, body)
+
+
+def test_history_reads_need_the_header(srv):
+    """Past conversations are only served with X-Voice-Agent, like every POST:
+    a page on another site can't send it without a preflight."""
+    for path in ("/voice/api/chats", "/voice/api/projects", "/voice/api/usage",
+                 "/voice/api/sessions", "/voice/api/transcript?id=x"):
+        try:
+            urllib.request.urlopen(srv.base + path, timeout=5)
+            raise AssertionError(path + " was served without the header")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, (path, e.code)
+
+
+def test_settings_choose_model_and_effort(srv):
+    """Model and effort chosen on the phone reach the next turn's command
+    line (30 Sep 2026); anything the CLI wouldn't take is refused, and
+    Default goes back to the desk's own model."""
+    state = srv.get("/voice/api/state")
+    assert "settings" in state["features"], state
+    assert state["settings"]["default_model"] == "opus[1m]", state["settings"]
+    code, body = srv.post("/voice/api/settings", json_body({"model": "sonnet", "effort": "low"}))
+    assert code == 200 and body["model"] == "sonnet" and body["effort"] == "low", (code, body)
+    for bad in ({"model": "gpt-5"}, {"effort": "ultra"}, [1, 2]):
+        code, _ = srv.post("/voice/api/settings", json_body(bad))
+        assert code == 400, bad
+    events = text_turn(srv, "Tell me a fact.")
+    done = [e for e in events if e["type"] == "done"]
+    assert done and done[0]["model"] == "claude-sonnet-fake", events
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--model") + 1] == "sonnet" and argv[argv.index("--effort") + 1] == "low", argv
+    srv.post("/voice/api/settings", json_body({"model": "", "effort": ""}))
+    text_turn(srv, "And now?")
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--model") + 1] == "opus[1m]" and argv[argv.index("--effort") + 1] == "medium", argv
+
+
+def test_voice_commands(srv):
+    """Spoken phrases Jarvis handles itself (1 Oct 2026: "how can I run
+    a compact... what are the voice commands... can I ask for them by voice").
+    Only a whole message that is a command counts: anything longer, and any
+    typed /command, still goes to Claude."""
+    vc = vas.voice_command
+    assert vc("Voice commands.") == ("help", None) and vc("Jarvis, what can I say?") == ("help", None)
+    assert vc("New chat.") == ("new", None) and vc("Start a new conversation please") == ("new", None)
+    assert vc("Compact this chat.") == ("compact", None) and vc("compact") == ("compact", None)
+    assert vc("Use Sonnet.") == ("model", "sonnet") and vc("switch to the default model") == ("model", "")
+    assert vc("Set effort to high.") == ("effort", "high") and vc("Max effort") == ("effort", "max")
+    assert vc("Switch to the holiday chat.") == ("switch", "holiday")
+    assert vc("Go back to the last chat") == ("previous", None)
+    assert vc("How much have I used today?") == ("usage", None)
+    for normal in ("/compact", "Can you compact the reading list into one table?", "Help me plan the holiday budget",
+                   "I think we should start a new chat about money", "use the other one", "", "use the car",
+                   "That took a lot of effort", "set the timer to ten", "new chat about the holiday",
+                   "how much have I got left in the budget", "use whatever you think"):
+        assert vc(normal) is None, normal
+    # Near misses (1 Oct: whisper heard "set effort to low" as "learn", then "love"):
+    # taken as the nearest command, with what was heard kept so Jarvis can say so.
+    assert vc("Set effort to learn.") == ("effort", "low", "learn") and vc("set effort to love") == ("effort", "low", "love")
+    assert vc("Set effect to hi.")[:2] == ("effort", "high") and vc("set effort to medum")[:2] == ("effort", "medium")
+    assert vc("Use Sonic.")[:2] == ("model", "sonnet") and vc("use octopus")[:2] == ("model", "opus")
+    assert vc("New chap.")[:2] == ("new", None) and vc("Compact this chap")[:2] == ("compact", None)
+
+    def said(events):
+        return " ".join(e["text"] for e in events if e["type"] == "say")
+
+    calls = len(srv.fake_calls())
+    events = text_turn(srv, "What can I say?")
+    done = events[-1]
+    assert "Compact this chat" in said(events) and done["type"] == "done" and done["command"] == "help" \
+        and not done["chat_changed"], events
+    assert len(srv.fake_calls()) == calls, "a command must not reach Claude"
+
+    text_turn(srv, "New chat.")
+    text_turn(srv, "Planning the holiday packing.")
+    holiday = srv.get("/voice/api/state")["session"]
+    events = text_turn(srv, "Which chat is this?")
+    assert "holiday packing" in said(events).lower() and "medium" not in said(events), events
+    text_turn(srv, "New chat")
+    assert srv.get("/voice/api/state")["session"] is None
+    text_turn(srv, "Checking the train times.")
+    car = srv.get("/voice/api/state")["session"]
+    events = text_turn(srv, "Switch to the holiday chat.")
+    assert srv.get("/voice/api/state")["session"] == holiday and events[-1]["chat_changed"], events
+    events = text_turn(srv, "Go back to the last chat.")
+    assert srv.get("/voice/api/state")["session"] == car, events
+    events = text_turn(srv, "Switch to the badminton chat.")
+    assert "couldn't find" in said(events) and srv.get("/voice/api/state")["session"] == car, events
+
+    text_turn(srv, "Use Haiku.")
+    events = text_turn(srv, "Set effort to learn.")
+    assert "heard learn, and took it as low" in said(events), events
+    assert srv.get("/voice/api/state")["settings"]["model"] == "haiku"
+    text_turn(srv, "Tell me a fact.")
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--model") + 1] == "haiku" and argv[argv.index("--effort") + 1] == "low", argv
+    srv.post("/voice/api/settings", json_body({"model": "", "effort": ""}))
+
+    events = text_turn(srv, "Compact this chat")
+    assert srv.fake_calls()[-1]["content"] == "/compact" and "Done" in said(events), events
+    events = text_turn(srv, "How much have I used?")
+    assert "Today" in said(events) and "cents" in said(events), events
+
+
+def test_turn_records_cost_and_context(srv):
+    """Each turn logs its own cost: the result's running total (restored on
+    resume since Claude Code v2.1.277) minus the chat's total before it, so
+    two turns of 5 cents read 0.05 and 0.05, not 0.05 and 0.10. And how big
+    the chat has grown, since every turn re-reads all of it (the voice chat
+    of 23-30 Sep had reached 430k tokens, about $0.27 a turn)."""
+    srv.post("/voice/api/new")
+    text_turn(srv, "First message of a new chat.")
+    events = text_turn(srv, "Second message.")
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["cost"] == 0.05 and done["context"] == 1210, done
+    turns = srv.turns()[-2:]
+    assert [t["cost"] for t in turns] == [0.05, 0.05], turns
+    assert turns[0]["session"] == turns[1]["session"] and turns[1]["cost_total"] == 0.1, turns
+    assert turns[1]["context"] == 1210 and turns[1]["tokens"]["output_tokens"] == 7, turns[1]
+    code, usage = srv.get_private("/voice/api/usage")
+    assert code == 200 and usage["chat"]["turns"] == 2 and abs(usage["chat"]["cost"] - 0.1) < 1e-9, usage
+    assert usage["last_turn"]["cost"] == 0.05 and usage["chat"]["context"] == 1210, usage
+    state = srv.get("/voice/api/state")
+    assert state["chat"]["context"] == 1210 and state["chat"]["id"] == turns[1]["session"], state
+
+
+def test_api_retries_said_and_logged(srv):
+    """Claude Code backing off from a failing API is said once, so the wait
+    doesn't sound like a hang, and logged with the turn's duration (7 Oct: a
+    two-minute reply with nothing in any log to say why)."""
+    events = text_turn(srv, "Please api retry.")
+    says = [e for e in events if e["type"] == "say"]
+    assert len(says) == 2 and "retrying" in says[0]["text"], says
+    t = srv.turns()[-1]
+    assert [r["attempt"] for r in t["retries"]] == [1, 2] and t["retries"][0]["error_status"] == 529, t
+    assert t["secs"] is not None and t["stderr"] is None, t
+    plain = text_turn(srv, "No trouble this time.")
+    assert srv.turns()[-1]["retries"] is None, srv.turns()[-1]
+    assert not any("retrying" in e.get("text", "") for e in plain if e["type"] == "say"), plain
+
+
+def test_chats_history_and_reopen(srv):
+    """One chat at a time, with a history to go back to (30 Sep): New
+    starts a fresh chat, the old one stays listed, opening it makes the next
+    turn resume it, and it can be renamed."""
+    srv.post("/voice/api/new")
+    text_turn(srv, "Plan the garden shed.")
+    first = srv.get("/voice/api/state")["session"]
+    srv.post("/voice/api/new")
+    assert srv.get("/voice/api/state")["session"] is None
+    text_turn(srv, "Something else entirely.")
+    second = srv.get("/voice/api/state")["session"]
+    assert first and second and first != second
+    code, chats = srv.get_private("/voice/api/chats")
+    ids = [c["id"] for c in chats["chats"]]
+    assert ids.index(second) < ids.index(first), "newest first"
+    row = next(c for c in chats["chats"] if c["id"] == first)
+    assert row["title"] == "Plan the garden shed." and not row["current"] and row["context"] == 1210, row
+    code, body = srv.post("/voice/api/chats/open", json_body({"id": first}))
+    assert code == 200 and body["id"] == first, (code, body)
+    assert [m["who"] for m in body["messages"]] == ["you", "claude"], body["messages"]
+    assert srv.get("/voice/api/state")["session"] == first
+    text_turn(srv, "Back to the shed.")
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--resume") + 1] == first, argv
+    code, _ = srv.post("/voice/api/chats/rename", json_body({"id": first, "name": "Garden shed"}))
+    assert code == 200
+    row = next(c for c in srv.get_private("/voice/api/chats")[1]["chats"] if c["id"] == first)
+    assert row["title"] == "Garden shed" and row["current"] and row["turns"] == 2, row
+    for bad in (str(uuid.uuid4()), "../../etc/passwd", ""):
+        code, _ = srv.post("/voice/api/chats/open", json_body({"id": bad}))
+        assert code == 404, (bad, code)
+
+
+def test_desk_session_continued_by_voice(srv):
+    """A notes-repo session started at the desk can be carried on by voice.
+    Its recorded system prompt has no voice rules (a resumed chat keeps the
+    prompt of its first request), so each message carries the reminder. One
+    that changed in the last few minutes is refused: it may be open in a
+    terminal, and two writers would fork the transcript."""
+    sid = str(uuid.uuid4())
+    path = srv.write_transcript(vas.REPO_PROJECT, sid, [
+        {"type": "user", "cwd": vas.REPO, "message": {"content": "Desk question"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Desk answer"}]}},
+        {"type": "custom-title", "customTitle": "Desk work"},
+        {"type": "cost-state", "totalCostUSD": 2.0}])
+    code, body = srv.post("/voice/api/chats/open", json_body({"id": sid}))
+    assert code == 409 and "desk" in body["error"], (code, body)
+    assert sid not in [c["id"] for c in srv.get_private("/voice/api/chats")[1]["chats"]], \
+        "a refused open must leave no trace in the history"
+    old = time.time() - 600
+    os.utime(path, (old, old))
+    code, body = srv.post("/voice/api/chats/open", json_body({"id": sid}))
+    assert code == 200 and body["title"] == "Desk work", (code, body)
+    events = text_turn(srv, "Carry on by voice.")
+    call = srv.fake_calls()[-1]
+    assert call["argv"][call["argv"].index("--resume") + 1] == sid
+    assert call["content"].startswith(vas.VOICE_REMINDER) and call["content"].endswith("Carry on by voice.")
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["cost"] == 0.05 and done["cost_total"] == 2.05, done
+    code, tr = srv.get_private("/voice/api/transcript?id=" + sid)
+    assert [(m["who"], m["text"]) for m in tr["messages"]][-2:] == [("you", "Carry on by voice."),
+                                                                   ("claude", "Hello from the fake.")], tr
+    turn = srv.turns()[-1]
+    assert turn["prompt"] == "Carry on by voice.", "the log keeps what was said, not the reminder"
+
+
+def test_question_answered_by_a_button(srv):
+    """The spoken yes/no end to end: Claude Code's permission request becomes
+    a confirm event, a Yes tap (the app's v0.7 buttons send {"decision"})
+    goes back to it as an allow, and the turn carries on. Until now no test
+    covered this path, only the classifier behind it."""
+    import http.client
+    srv.post("/voice/api/new")
+    conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=60)
+    conn.request("POST", "/voice/api/turn", body=json.dumps({"text": "please ask me first"}),
+                 headers={"X-Voice-Agent": "1", "Content-Type": "application/json"})
+    resp = conn.getresponse()
+    events = []
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        if not line.strip():
+            continue
+        ev = json.loads(line)
+        events.append(ev)
+        if ev["type"] == "confirm":
+            assert ev["question"] == "I'd like to run a harmless test command. Yes or no?", ev
+            assert srv.get("/voice/api/state")["pending_question"] == ev["id"]
+            code, body = srv.post("/voice/api/answer", json_body({"id": ev["id"], "decision": "yes"}))
+            assert code == 200 and body["verdict"] == "yes", (code, body)
+    conn.close()
+    kinds = [e["type"] for e in events]
+    assert "confirmed" in kinds and kinds[-1] == "done", kinds
+    assert [e for e in events if e["type"] == "confirmed"][0]["verdict"] == "yes"
+    assert any(e["type"] == "say" and "You said yes" in e["text"] for e in events), events
+    assert srv.turns()[-1]["confirms"][0]["verdict"] == "yes"
+
+
+def test_compact_the_chat(srv):
+    """Claude Code's /compact, from a button (asked for as "hook up the built-in
+    commands", 30 Sep): the chat is summarised, so later messages don't
+    re-read all of it. Sent as the message itself, never behind the voice
+    reminder (it must start the message to be a command). Typed as a message,
+    its result, which isn't streamed, is still spoken."""
+    srv.post("/voice/api/new")
+    code, body = srv.post("/voice/api/chats/compact")
+    assert code == 400, "nothing to compact in a new chat"
+    text_turn(srv, "Something worth summarising.")
+    code, body = srv.post("/voice/api/chats/compact")
+    assert code == 200 and body["compacted"] and body["before"] == 1210, (code, body)
+    assert body["result"] == "Compacted.", body
+    assert srv.fake_calls()[-1]["content"] == "/compact"
+    events = text_turn(srv, "/compact")
+    assert any(e["type"] == "say" and e["text"] == "Compacted." for e in events), events
+    # A desk chat: the reminder goes in front of words, not in front of a command.
+    sid = str(uuid.uuid4())
+    path = srv.write_transcript(vas.REPO_PROJECT, sid, [
+        {"type": "user", "cwd": vas.REPO, "message": {"content": "Desk question"}}])
+    os.utime(path, (time.time() - 600, time.time() - 600))
+    assert srv.post("/voice/api/chats/open", json_body({"id": sid}))[0] == 200
+    code, body = srv.post("/voice/api/chats/compact")
+    assert code == 200 and srv.fake_calls()[-1]["content"] == "/compact", srv.fake_calls()[-1]
+
+
+def test_plan_usage_from_claude_code(srv):
+    """Plan limits aren't in any turn's output; Claude Code's own /usage has
+    them. Run on its own: no session saved, no tools, not in a chat; the
+    terminal's colour codes stripped."""
+    code, body = srv.get_private("/voice/api/usage/plan")
+    assert code == 200 and body["text"] == "Current session: 12% used\nCurrent week: 30% used", (code, body)
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[-1] == "/usage" and "--no-session-persistence" in argv and "--resume" not in argv, argv
+    assert argv[argv.index("--tools") + 1] == "", argv
+
+
+def test_session_browser_all_projects(srv):
+    """Every project's sessions can be listed and read (the session browser
+    idea, 30 Sep 2026); only the working folder's can be continued, since a
+    voice run works there under its permission rules."""
+    where = os.path.join(HOME, "git", "Example")
+    other, sid = vas.project_key(where), str(uuid.uuid4())
+    srv.write_transcript(other, sid, [
+        {"type": "user", "cwd": where, "message": {"content": "Fix the build"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed."}]}},
+        {"type": "ai-title", "aiTitle": "Build fix"}])
+    code, got = srv.get_private("/voice/api/projects")
+    by = {p["project"]: p for p in got["projects"]}
+    assert by[vas.REPO_PROJECT]["resumable"] and not by[other]["resumable"], by
+    assert by[other]["label"] == "~/git/Example" and by[other]["sessions"] == 1, by[other]
+    code, got = srv.get_private("/voice/api/sessions?project=" + other)
+    assert code == 200 and got["sessions"][0]["id"] == sid and got["sessions"][0]["title"] == "Build fix", got
+    code, tr = srv.get_private("/voice/api/transcript?project=%s&id=%s" % (other, sid))
+    assert [m["who"] for m in tr["messages"]] == ["you", "claude"] and not tr["resumable"], tr
+    code, _ = srv.post("/voice/api/chats/open", json_body({"id": sid}))
+    assert code == 404, "a session from another project must not be continued here"
+    for bad in ("../../etc", vas.project_key(os.path.join(HOME, "nothing-here"))):
+        code, _ = srv.get_private("/voice/api/sessions?project=" + bad)
+        assert code == 404, (bad, code)
+
+
+# ---------------------------------------------------------------- 3. browser
+def test_browser_wake_then_silence(srv):
+    """ "Hey Jarvis" then nothing: listens, gives up after 8s, sends no turn."""
+    out = browser(srv, "wake-silence", "wake")
+    assert len(events(out, "wake-on")) == 1
+    assert len(events(out, "wake")) == 1, out["events"]
+    assert len(events(out, "listening")) >= 1
+    ends = events(out, "auto-end")
+    assert ends and ends[0]["heard"] is False, ends
+    assert not out["turns"], out["turns"]
+    assert not events(out, "wake-drop"), "chunks dropped (cold model?)"
+
+
+def test_browser_wake_then_talk_straight_on(srv):
+    """ "Hey Jarvis" and straight on talking must send the message. It gave up
+    with "Didn't hear anything" on the phone with the screen off (24 Sep): the
+    recording's noise floor started from a frame of speech."""
+    out = browser(srv, "wake-talk-on", "wake")
+    ends = events(out, "auto-end")
+    assert ends and ends[0]["heard"] is True, ends
+    assert len(out["turns"]) == 1, out["turns"]
+    assert out["turns"][0]["type"] == "audio/wav"
+    assert out["turns"][0]["bytes"] > 5 * 32000, "recording shorter than 5s: %s" % out["turns"]
+
+
+def test_browser_no_wake_on_speech(srv):
+    """Ordinary speech near the phone never triggers."""
+    out = browser(srv, "no-wake", "wake")
+    assert not events(out, "wake"), events(out, "wake")
+    assert not out["turns"]
+
+
+def test_browser_double_tap_starts_once(srv):
+    """A second 👂 tap while the model loads must not start a second listener:
+    on 24 Sep the orphan swallowed a "Hey Jarvis" and couldn't be turned off."""
+    out = browser(srv, "wake-silence", "wake-double-tap")
+    assert len(events(out, "wake-on")) == 1, events(out, "wake-on")
+    assert len(events(out, "wake-tap-while-starting")) == 1
+
+
+def test_browser_tap_after_autosend(srv):
+    """A habitual Send tap just after auto-send must not cancel the message
+    (24 Sep: a tap 0.7s later arrived as Interrupt)."""
+    out = browser(srv, "wake-talk-on", "wake-then-tap")
+    assert len(out["turns"]) == 1, out["turns"]
+    assert out["stops"] == 0, "the tap interrupted the turn"
+    assert len(events(out, "tap-after-autosend-ignored")) == 1
+    assert out["texts"]["busy"] == "Interrupt"
+
+
+def test_browser_push_to_talk(srv):
+    """Plain Talk / Send with no headset mode: records, sends one wav turn."""
+    out = browser(srv, "talk", "push-to-talk")
+    assert out["texts"]["recording"] == "Send", out["texts"]
+    assert len(out["turns"]) == 1 and out["turns"][0]["type"] == "audio/wav", out["turns"]
+    assert out["turns"][0]["bytes"] > 3 * 32000
+
+
+def test_browser_pip_keeps_wake_working(srv):
+    """🖼 opens the floating window, starts the wake word, and "Hey Jarvis" is
+    still heard with it up. (Whether it keeps the mic live off the main screen
+    is the phone test; this guards that the feature itself still works.)"""
+    out = browser(srv, "wake-silence", "pip")
+    assert events(out, "pip-on") and not events(out, "pip-fail"), out["events"]
+    assert out["texts"]["pip"] == "true"
+    assert len(events(out, "wake-on")) == 1 and len(events(out, "wake")) == 1, out["events"]
+
+
+def test_browser_typed_turn_and_interrupt_label(srv):
+    """While Claude works the big button reads Interrupt, and Talk after (23 Sep:
+    it read Stop and silently killed two turns)."""
+    out = browser(srv, "talk", "typed")
+    assert out["turns"] and out["turns"][0]["type"] == "application/json"
+    assert out["texts"]["busy"] == "Interrupt", out["texts"]
+    assert out["texts"]["after"] == "Talk", out["texts"]
+
+
+def test_browser_model_and_chats(srv):
+    """The page's v0.7 controls: the model picker changes the server's
+    setting, Chats lists past chats and opens one, and every session can be
+    browsed by folder."""
+    srv.post("/voice/api/new")
+    text_turn(srv, "Oldest chat for the page.")
+    oldest = srv.get("/voice/api/state")["session"]
+    srv.post("/voice/api/new")
+    text_turn(srv, "Newest chat for the page.")
+    srv.post("/voice/api/settings", json_body({"model": ""}))
+    out = browser(srv, "talk", "settings-and-chats")
+    t = out["texts"]
+    assert t["models"] == ",opus,sonnet,fable,haiku", t
+    assert srv.get("/voice/api/state")["settings"]["model"] == "sonnet"
+    assert t["items"][0].startswith("＋ New chat") and t["items"][2].startswith("🗜 Compact this chat"), t["items"]
+    assert t["items"][3].startswith("● Newest chat for the page."), t["items"]
+    assert t["panelHidden"] == "true" and srv.get("/voice/api/state")["session"] == oldest
+    assert "continuing “Oldest chat for the page.”" in out["log"], out["log"]
+    assert any(i.startswith(vas.REPO.replace(HOME, "~", 1)) and "can continue" in i for i in t["projects"]), t["projects"]
+    srv.post("/voice/api/settings", json_body({"model": ""}))
+
+
+# ---------------------------------------------------------------- runner
+def main():
+    args = sys.argv[1:]
+    fast = "--fast" in args
+    pick = args[args.index("-k") + 1] if "-k" in args else ""
+    tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
+    tests = [(n, f) for n, f in tests if pick in n and not (fast and n.startswith("test_browser"))]
+    srv = None
+    passed, failed = 0, []
+    t_all = time.time()
+    try:
+        for name, fn in tests:
+            needs_srv = fn.__code__.co_argcount == 1
+            if needs_srv and srv is None:
+                srv = TestServer()
+            t0 = time.time()
+            try:
+                fn(srv) if needs_srv else fn()
+                passed += 1
+                print("  ok    %-45s %5.1fs" % (name[5:], time.time() - t0), flush=True)
+            except Exception as exc:
+                failed.append(name)
+                print("  FAIL  %-45s %5.1fs\n        %s" % (name[5:], time.time() - t0,
+                      "".join(traceback.format_exception_only(type(exc), exc)).strip()[:800]), flush=True)
+    finally:
+        if srv:
+            srv.close()
+    print("\n%d passed, %d failed in %.0fs" % (passed, len(failed), time.time() - t_all))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

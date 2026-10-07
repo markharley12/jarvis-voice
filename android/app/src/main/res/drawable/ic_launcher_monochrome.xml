@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Jarvis v0.8 icon (1 Oct 2026): the app's orb, with a voice waveform. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M24,54 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0 Z" android:strokeColor="#FF000000" android:strokeWidth="3.1" android:fillColor="#00000000"/>
+    <path android:pathData="M42,51 L42,57 M48,45.6 L48,62.4 M54,41.4 L54,66.6 M60,45.6 L60,62.4 M66,51 L66,57" android:strokeColor="#FF000000" android:strokeWidth="3.8" android:strokeLineCap="round"/>
+</vector>

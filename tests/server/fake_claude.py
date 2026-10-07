@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p` in the voice-agent tests: it never calls the API.
+
+The test server runs it (VOICE_AGENT_CLAUDE) in place of Claude Code. It
+speaks the same stream-json protocol the server uses: it reads the
+initialize request and one user message from stdin, then prints an init
+event, a streamed reply, an assistant message with token usage and a result
+with a running cost, and exits.
+
+What it was given is appended to $FAKE_CLAUDE_LOG as one JSON line (argv and
+the user message), so a test can check the flags a turn was run with. It
+keeps a transcript in $VOICE_AGENT_PROJECTS_DIR the way Claude Code does, so
+the chat history and the session browser have something to read, and it
+restores a resumed session's running cost from that transcript's last
+cost-state, as Claude Code does since v2.1.277.
+"""
+import json
+import os
+import re
+import sys
+import time
+import uuid
+
+TURN_COST = 0.05          # dollars per turn, so a test can check the arithmetic
+CONTEXT = 1210            # the reported prompt size: 10 + 1000 + 200
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+
+
+def main():
+    if sys.argv[-1] == "/usage":
+        # Claude Code's /usage run on its own (--output-format json): one result.
+        with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
+            fh.write(json.dumps({"argv": sys.argv[1:], "content": None}) + "\n")
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                          "result": "\x1b[1mCurrent session\x1b[22m: 12% used\nCurrent week: 30% used"}))
+        return
+    lines = []
+    for line in sys.stdin:
+        lines.append(json.loads(line))
+        if lines[-1].get("type") == "user":
+            break
+    message = next((l for l in lines if l.get("type") == "user"), {}).get("message", {})
+    sid = arg("--resume") or str(uuid.uuid4())
+    model = {"opus": "claude-opus-fake", "sonnet": "claude-sonnet-fake", "haiku": "claude-haiku-fake",
+             "fable": "claude-fable-fake"}.get(arg("--model") or "", arg("--model") or "claude-default-fake")
+    with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
+        fh.write(json.dumps({"argv": sys.argv[1:], "content": message.get("content")}) + "\n")
+
+    folder = os.path.join(os.environ["VOICE_AGENT_PROJECTS_DIR"],
+                          re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+    os.makedirs(folder, exist_ok=True)
+    transcript = os.path.join(folder, sid + ".jsonl")
+    before = 0.0
+    if os.path.exists(transcript):
+        for line in open(transcript):
+            if '"cost-state"' in line:
+                before = json.loads(line)["totalCostUSD"]
+    total = round(before + TURN_COST, 6)
+    reply = "Hello from the fake."
+    if "slow" in str(message.get("content")):
+        time.sleep(3)
+    if "ask me" in str(message.get("content")):
+        # A permission request, the way Claude Code sends one under
+        # --permission-prompt-tool stdio; the server asks on the phone and
+        # writes the answer back on stdin as a control_response.
+        sys.stdout.write(json.dumps({"type": "control_request", "request_id": "perm1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash",
+            "input": {"command": "true", "description": "run a harmless test command"}}}) + "\n")
+        sys.stdout.flush()
+        for line in sys.stdin:
+            j = json.loads(line)
+            if j.get("type") == "control_response":
+                behavior = j["response"]["response"].get("behavior")
+                reply = "You said yes." if behavior == "allow" else "You said no."
+                break
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    usage = {"input_tokens": 10, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 200,
+             "output_tokens": 5}
+    with open(transcript, "a") as fh:
+        for entry in ({"type": "user", "sessionId": sid, "cwd": os.getcwd(), "timestamp": now,
+                       "message": {"role": "user", "content": message.get("content")}},
+                      {"type": "assistant", "sessionId": sid, "timestamp": now,
+                       "message": {"model": model, "content": [{"type": "text", "text": reply}],
+                                   "usage": usage}},
+                      {"type": "cost-state", "sessionId": sid, "totalCostUSD": total}):
+            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    def out(obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    out({"type": "system", "subtype": "init", "session_id": sid, "model": model})
+    if message.get("content") == "/compact":
+        # A built-in command: no streamed reply, a compact_boundary, and the result text.
+        out({"type": "system", "subtype": "compact_boundary",
+             "compact_metadata": {"trigger": "manual", "pre_tokens": CONTEXT}})
+        out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+             "result": "Compacted.", "duration_ms": 900, "total_cost_usd": total, "usage": {},
+             "modelUsage": {}})
+        return
+    if "api retry" in str(message.get("content")):
+        out({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+             "retry_delay_ms": 500, "error_status": 529, "error": "overloaded"})
+        out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10,
+             "retry_delay_ms": 1000, "error_status": 529, "error": "overloaded"})
+    out({"type": "stream_event", "event": {"type": "content_block_delta",
+                                           "delta": {"type": "text_delta", "text": reply}}})
+    out({"type": "stream_event", "event": {"type": "content_block_stop"}})
+    out({"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": reply}],
+                                          "usage": usage}})
+    out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+         "result": reply, "duration_ms": 1234, "total_cost_usd": total,
+         "usage": dict(usage, output_tokens=7),
+         "modelUsage": {model: {"inputTokens": 10, "outputTokens": 7, "costUSD": total}}})
+
+
+if __name__ == "__main__":
+    main()

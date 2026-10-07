@@ -1,0 +1,185 @@
+# jarvis-voice
+
+Talk to [Claude Code](https://claude.com/claude-code) running on your own
+computer, hands-free, from your phone. Say **"Hey Jarvis"**, say what you
+want, and hear the reply in your headphones. Claude runs on the computer, in a
+folder you choose, and asks you out loud, yes or no, before it runs any shell
+command.
+
+```text
+phone (Android app or web page)                  your computer (the server)
+  mic --> noise gate --> "Hey Jarvis"? -------->  wake word (openWakeWord)
+  record until you stop talking  -------------->  whisper.cpp -> claude -p
+  play the reply  <------------------------------ piper, one sentence at a time
+  "yes"/"no" to a question  -------------------->  permission answer
+```
+
+The phone and the computer talk over a private network (built and used with
+[Tailscale](https://tailscale.com)). The server binds `127.0.0.1` only and is
+reached through `tailscale serve`, so nothing is exposed to the internet, and
+speech-to-text runs on your computer, so your audio never leaves your tailnet.
+
+It's a personal project, built and used daily from late September 2026. Most
+code comments say which real failure a piece of code fixes and when it
+was found, and nearly every test replays one of those failures.
+
+## What a voice session may do
+
+| Kind of action | What happens |
+| -------------- | ------------ |
+| Read, search, edit files in the working folder | Just happens |
+| Edit files under `.claude/` (or other `VOICE_AGENT_ASK_DIRS`) | Asked out loud, yes or no |
+| Any shell command, web fetch or web search | Asked out loud, yes or no. Only a short, clear "yes" approves |
+| `sudo`, `git push`, `rm -r` / `rm -rf` | Refused, whatever is said |
+| Sub-agents, scheduling, notebooks and similar | Removed from voice sessions |
+
+Every question is spoken using the tool's own description ("check which files
+have changed"), so each yes means one thing. If nothing is said within two
+minutes, the answer is no.
+
+## Parts
+
+| Part | Where | Notes |
+| ---- | ----- | ----- |
+| Server | `server/voice_agent_server.py` | Python 3, standard library only. Serves the API, the web page, and runs `claude -p` per turn |
+| Wake word worker | `server/wake_word_worker.py` | [openWakeWord](https://github.com/dscripka/openWakeWord) in its own venv, run by the server |
+| Setup | `server/setup.sh`, `server/voice-agent.service` | Builds whisper.cpp, installs a systemd user service, adds the `/voice` tailnet mount |
+| Android app | `android/` | Kotlin, no AndroidX, min Android 10 (API 29) |
+| App core logic | `android/app/src/main/java/app/jarvisvoice/core/` | Plain Kotlin, no Android code: tested on the JVM |
+| Tests | `tests/server/`, `android/app/src/test/`, `tools/` | See [Tests](#tests) |
+
+**Why an app as well as a web page:** a web page's microphone goes silent
+10–20 seconds after the screen locks. Only an app with a microphone
+*foreground service* may listen with the phone in a pocket, and that is what
+the app is: the web page's wake-word loop, ported to Kotlin. The web page at
+`/voice` still works on screen.
+
+## Setting up the server
+
+Needs Linux with systemd, Python 3.10+,
+[Claude Code](https://docs.claude.com/en/docs/claude-code) signed in,
+[piper](https://github.com/rhasspy/piper) with a voice, and `cmake` and a C++
+compiler for whisper.cpp. Tailscale is optional but strongly recommended.
+
+```bash
+VOICE_AGENT_WORKDIR=~/notes VOICE_AGENT_USER=Sam server/setup.sh
+```
+
+That builds whisper.cpp (~15 MB of source, a few minutes of CPU), downloads
+the `ggml-base.en` model (~148 MB), installs and starts the service, adds the
+`/voice` mount if Tailscale is there, and runs a typed test turn. Every step
+checks whether it's already done, so re-running it is safe.
+
+For the wake word, make a venv with openWakeWord:
+
+```bash
+python3 -m venv ~/.venvs/wakeword
+~/.venvs/wakeword/bin/pip install openwakeword numpy scipy
+```
+
+### Configuration
+
+All optional, set in the environment (the service template sets the first two).
+
+| Variable | Default | What it is |
+| -------- | ------- | ---------- |
+| `VOICE_AGENT_WORKDIR` | the current folder | Where Claude works. Its `CLAUDE.md` applies |
+| `VOICE_AGENT_USER` | `the user` | The name Claude calls you by |
+| `VOICE_AGENT_ASK_DIRS` | `.claude` | Subfolders of the working folder where edits need a yes |
+| `VOICE_AGENT_CLAUDE` | `~/.local/bin/claude` | The Claude Code binary |
+| `VOICE_AGENT_PIPER`, `VOICE_AGENT_VOICE` | `~/.local/piper/piper`, `~/.local/piper-voices/en_GB-alan-medium.onnx` | Text-to-speech |
+| `VOICE_AGENT_SPEAK_CONF` | `~/.claude/speak.conf` | Optional `VOICE=` and `LENGTH_SCALE=` overrides |
+| `VOICE_AGENT_WHISPER_SRC`, `VOICE_AGENT_WHISPER_MODEL` | `~/.local/src/whisper.cpp`, `~/.local/share/whisper/ggml-base.en.bin` | Speech-to-text. A CUDA build in `build-cuda/` is used first if present |
+| `VOICE_AGENT_WAKE_PYTHON` | `~/.venvs/wakeword/bin/python3` | The wake-word venv |
+| `VOICE_AGENT_STATE_DIR` | `~/.claude/voice-agent` | Chats, settings and the turn log |
+| `WAKE_THRESHOLD` | `0.5` | openWakeWord score that counts as "Hey Jarvis" |
+
+Without whisper.cpp, the web page falls back to the phone browser's own speech
+recognition and says so (Chrome sends that audio to Google).
+
+## The Android app
+
+Needs JDK 17–21 (Gradle here doesn't run on JDK 25) and the Android SDK
+(platform 36, build-tools 35).
+
+```bash
+cd android
+echo "sdk.dir=$HOME/Android/Sdk" > local.properties
+./gradlew -Pphone assembleDebug   # -> app/build/outputs/apk/debug/app-debug.apk, arm64 only (~18 MB)
+```
+
+1. Install the APK on the phone (allow installing from unknown sources for
+   whatever app opens it).
+2. In Settings, enter the server URL, e.g. `https://my-pc.my-tailnet.ts.net/voice`.
+3. Choose the mic:
+   - **Phone mic** (default): replies stay at music quality.
+   - **The headset's mic**: Jarvis becomes a self-managed phone call, so the
+     headset's (or car's) end-call button hangs it up. Replies sound like a
+     phone call, which is a Bluetooth limit, not an app one.
+4. **Start.** A notification shows the status, with **Talk** and **Stop**.
+   Say "Hey Jarvis", wait for the beep, and talk; it sends when you stop.
+
+Beeps: high = listening; lower = sent; buzz = nothing heard or an error; a
+long tone = Claude is asking a yes/no question, repeated every 20 s until you
+answer. After a reply the mic reopens by itself for a couple of seconds
+(auto-listen), so a conversation needs no wake word.
+
+Also in the app: chats (new, rename, carry on an old one), a read-only browser
+of every Claude Code session on the computer, a text box, Yes/No buttons,
+model and effort, usage and cost, `/compact`, voice commands ("new chat",
+"switch to the holiday chat", "use sonnet", "voice commands" for the list),
+and a floating bubble.
+
+Inside the app:
+
+- `core/Session.kt`: the whole hands-free loop. It listens for the wake word,
+  records the message, sends it, plays the reply, answers yes/no questions,
+  and interrupts Claude if you say "Hey Jarvis" while it's working.
+- `core/WakeGate.kt`: sends only sound above the room's noise floor to the
+  wake-word detector, with 1.5 s of pre-roll. Silence costs no data.
+- `core/Endpointer.kt` and `core/SileroVad.kt`: when you've stopped talking,
+  decided by [Silero VAD](https://github.com/snakers4/silero-vad) on the phone
+  (road noise defeated a loudness rule: it cut off 7 of 20 messages in a car).
+- `android/JarvisService.kt`: the foreground service that holds the mic. It
+  also notices when Android silences the mic, and restarts it.
+- `android/Call.kt`: Jarvis as a Telecom self-managed call.
+
+## Tests
+
+```bash
+~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py          # server: logic, HTTP, wake word, headless browser
+~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py --fast   # skip the browser scenarios
+```
+
+```bash
+cd android && ./gradlew testDebugUnitTest   # app unit tests
+```
+
+```bash
+tools/integration.sh                         # app core against a real server, in real time
+```
+
+```bash
+python3 tools/ui_smoke.py                    # the real app on a phone or emulator, driven like a person would
+```
+
+Claude is always faked in tests (`tests/server/fake_claude.py`), so no test
+runs a real turn or costs anything. Test audio is spoken by piper and cached.
+The browser scenarios need Node, Google Chrome and `playwright-core`
+(found via `$PLAYWRIGHT_CORE` or a global npm install).
+
+## Known limits
+
+- The wake word runs on the computer, so the phone streams sound above the
+  room's noise floor to it while waiting for "Hey Jarvis".
+- One chat is active at a time, and only sessions started in the working
+  folder can be continued (others are read-only).
+- English only (the whisper model and the yes/no classifier).
+- Each turn is a fresh `claude -p --resume`, so a long chat re-reads all of
+  its context every message; the app shows how big it has grown and offers
+  `/compact`.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Bundled and downloaded third-party parts are
+listed in [THIRD_PARTY.md](THIRD_PARTY.md).

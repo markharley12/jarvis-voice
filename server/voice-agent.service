@@ -1,0 +1,17 @@
+# A template: server/setup.sh fills in the @...@ values and installs it as
+# ~/.config/systemd/user/voice-agent.service.
+[Unit]
+Description=Jarvis: Claude Code by voice from the phone (served on the tailnet at /voice)
+After=network.target
+
+[Service]
+Type=simple
+Environment=VOICE_AGENT_WORKDIR=@WORKDIR@
+Environment="VOICE_AGENT_USER=@USER@"
+ExecStart=/usr/bin/python3 @SERVER@ --port @PORT@
+Restart=always
+RestartSec=5
+# Binds 127.0.0.1 only; Tailscale proxies /voice to it, so it is never itself exposed.
+
+[Install]
+WantedBy=default.target
