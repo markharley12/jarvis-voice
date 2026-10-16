@@ -29,6 +29,12 @@ even to commands the desk settings pre-approve; sudo, git push and recursive rm
 are denied outright. Hooks are disabled for these runs, otherwise a desk
 read-aloud hook would also speak every reply through the PC.
 
+That is approval level 2, Standard, plus one thing: a shell command that only
+looks at a file (cat, grep, ls...) isn't asked about. Settings and the
+"set approvals to N" voice command choose another level (APPROVALS): 1 asks
+about everything, 3 lets read-only commands and web lookups through too, 4
+asks nothing. sudo, git push and recursive rm are refused at every level.
+
     VOICE_AGENT_WORKDIR=~/notes python3 server/voice_agent_server.py   # port 8767
     python3 server/voice_agent_server.py --port N
 
@@ -43,6 +49,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -116,8 +123,63 @@ ALLOWED_TOOLS = ["Read", "Glob", "Grep",
 # otherwise rewrite its own permission rules.
 ASK_RULES = ["Bash", "WebFetch", "WebSearch"] + [
     rule for d in ASK_DIRS for rule in ("Edit(/" + REPO + "/" + d + "/**)", "Write(/" + REPO + "/" + d + "/**)")]
-# Never, whatever is said into the phone. Deny outranks everything.
-DENY_RULES = ["Bash(sudo:*)", "Bash(git push:*)", "Bash(rm -rf:*)", "Bash(rm -r:*)"]
+# Never, whatever is said into the phone or the approval level. Deny outranks
+# everything. Forms these prefixes miss (`git -C dir push`, `cd x && sudo y`)
+# are caught by refused() below.
+DENY_RULES = ["Bash(sudo:*)", "Bash(git push:*)", "Bash(rm -rf:*)", "Bash(rm -r:*)",
+              "Bash(rm -fr:*)", "Bash(rm -R:*)", "Bash(rm --recursive:*)"]
+
+# Approval levels (16 Oct 2026, per the user: too many yes/no questions).
+# Chosen in Settings or by voice, kept in state.json, applied from the next
+# message. Levels 2-4 run with the same rules above; the server answers the
+# questions it may answer itself (auto_decision) and asks the rest. Level 1
+# adds ask rules, since what's allowed outright never reaches the server.
+APPROVALS = [(1, "Ask for everything", "Every file read and edit, shell command and web lookup"),
+             (2, "Standard", "Reads, edits in the working folder and quick looks at a file (cat, grep...) "
+                             "just happen; other shell commands and the web are asked about"),
+             (3, "Ask before changes", "Read-only shell commands and web lookups just happen too; "
+                                       "anything that changes things is asked about"),
+             (4, "Ask nothing", "Everything just happens; sudo, git push and rm -r are still refused")]
+DEFAULT_APPROVAL = 2
+# Level 1: these as well as ASK_RULES, and every non-shell rule the desk
+# settings allow outright (Gmail, calendar, skills...).
+ASK_EVERYTHING = ["Read", "Glob", "Grep", "Edit", "Write", "Skill"]
+
+# Shell commands that only take a look at a file (16 Oct 2026, per the user):
+# never asked about at level 2 and up. Also cd, and sed printing line ranges.
+LOOK_COMMANDS = {"cat", "head", "tail", "grep", "ls", "wc"}
+# Read-only too, never asked about at level 3 and up. A command not listed
+# here is asked about, however harmless. git, systemctl and journalctl are
+# checked separately (read_only_git and friends).
+READ_COMMANDS = LOOK_COMMANDS | {
+    "pwd", "date", "whoami", "id", "uname", "uptime", "df", "du", "free", "stat", "file", "find",
+    "sort", "cut", "tr", "diff", "cmp", "comm", "basename", "dirname", "realpath", "readlink",
+    "which", "nl", "column", "tree", "md5sum", "sha256sum", "jq", "echo", "ps", "pgrep", "lsblk"}
+# Options that write a file, run another program or never finish. Two
+# characters is a short option, matched inside a cluster (-fn5); longer is a
+# prefix (--vacuum covers --vacuum-size=1G).
+BAD_OPTIONS = {"tail": ("-f", "-F", "--follow", "--retry"),
+               "sort": ("-o", "--output", "--compress-program"),
+               "find": ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fls"),
+               "date": ("-s", "--set"), "tree": ("-o",), "file": ("-C", "--compile"),
+               "journalctl": ("-f", "--follow", "--vacuum", "--rotate", "--flush", "--sync",
+                              "--relinquish-var", "--smart-relinquish-var", "--setup-keys",
+                              "--update-catalog"),
+               "git": ("--output", "-O", "--open-files-in-pager")}
+GIT_READ = {"status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe",
+            "shortlog", "grep"}
+# Subcommands that also make or delete things, read-only only with these options.
+GIT_LISTS = {"branch": {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list",
+                        "--show-current", "--no-color"},
+             "remote": {"-v", "--verbose"}, "tag": {"-l", "--list", "-n"}}
+SYSTEMCTL_READ = {"status", "is-active", "is-enabled", "is-failed", "list-units", "list-timers",
+                  "list-unit-files", "show", "cat"}
+# A line range printed by sed: 5p, 10,20p, 100,$p, $p.
+SED_PRINT = re.compile(r"(\d+(,(\d+|\$))?|\$)p")
+# At level 4 a command that mentions one of the refused three anywhere is
+# still asked about: `bash -c "sudo ..."` or `xargs rm -r` hide it from both
+# the deny rules and refused().
+REFUSED_MENTION = re.compile(r"\bsudo\b|\bgit\b.*\bpush\b|\brm\b.*\s(-[A-Za-z]*[rR][A-Za-z]*|--recursive)\b")
 # Tools with no business in a voice turn; removing them avoids odd questions.
 DISALLOWED_TOOLS = ["Task", "Artifact", "ArtifactComments", "ArtifactData", "DesignSync",
                     "CronCreate", "CronDelete", "CronList", "RemoteTrigger", "ScheduleWakeup",
@@ -149,7 +211,8 @@ unless asked; name the thing instead ("the reading list").
 something said is ambiguous or implausible, ask before acting. After logging \
 anything, read back what you wrote in one sentence.
 - Reading, searching and editing files in the working folder needs no \
-permission. Shell commands and web access do: each one is read aloud to {whom} \
+permission. Shell commands and web access may, depending on the approval level \
+{whom} has chosen: each one that needs it is read aloud to {whom} \
 as a yes-or-no question, using the Bash tool's description field, so make that \
 description a short, specific, plain-English action ("check which files have \
 changed", "commit the reading list"). One command per call, no chains, so each \
@@ -157,7 +220,7 @@ question means one thing. If the answer is no, don't retry the same thing; ask \
 what they want. sudo, git push and recursive rm are blocked outright in voice mode.
 - Jarvis handles some spoken phrases itself, and they never reach you: new \
 chat, compact this chat, list my chats, switch to a chat, use a model, set \
-effort, usage, and "voice commands" for the list. If asked what can be said, \
+effort, set approvals, usage, and "voice commands" for the list. If asked what can be said, \
 suggest saying "voice commands".
 The working folder's CLAUDE.md rules still apply.""".format(who=USER_CAP, whom=USER)
 
@@ -170,7 +233,7 @@ The working folder's CLAUDE.md rules still apply.""".format(who=USER_CAP, whom=U
 VOICE_REMINDER = ("(Voice mode: " + USER + " is talking to you through Jarvis, a phone voice "
                   "agent, and every word you write is read aloud. Reply in a few short plain "
                   "sentences: no tables, lists, headings, code blocks or URLs. Shell commands "
-                  "and web access are asked about on the phone as yes-or-no questions, using "
+                  "and web access may be asked about on the phone as yes-or-no questions, using "
                   "the Bash tool's description as the question, so keep it short and specific.)")
 
 # Model and effort, chosen from the phone (30 Sep 2026). "" means Default:
@@ -242,13 +305,20 @@ def desk_defaults():
         return "", ""
 
 
+def approval_level(state):
+    level = state.get("approval")
+    return level if level in dict((n, l) for n, l, _ in APPROVALS) else DEFAULT_APPROVAL
+
+
 def settings_view(state=None):
     state = load_state() if state is None else state
     model, _ = desk_defaults()
     return {"model": state.get("model", ""), "effort": state.get("effort", ""),
             "models": [{"id": k, "label": v} for k, v in MODELS],
             "efforts": [{"id": k, "label": v} for k, v in EFFORTS],
-            "default_model": model, "default_effort": VOICE_EFFORT}
+            "default_model": model, "default_effort": VOICE_EFFORT,
+            "approval": approval_level(state),
+            "approvals": [{"id": n, "label": l, "detail": d} for n, l, d in APPROVALS]}
 
 
 def log_turn(entry):
@@ -608,6 +678,152 @@ def describe_request(req):
     return "I'd like to %s. Yes or no?" % action, str(detail)[:600]
 
 
+def shell_segments(command):
+    """The simple commands in a shell command, as lists of words.
+
+    None if it uses anything but pipes, && / || / ; chains and output thrown
+    away to /dev/null: substitution, subshells, background jobs, other
+    redirects, more than one line. Quoted operators come out as operators,
+    which only ever makes a command look less safe than it is."""
+    if re.search(r"[\n\r`]|\$\(|\$\{", command):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    segments, cur, i = [], [], 0
+    while i < len(words):
+        w = words[i]
+        if w in ("|", "&&", "||", ";"):
+            if not cur:
+                return None
+            segments.append(cur)
+            cur = []
+        elif w in (">", ">>", "&>", "&>>", ">&"):
+            target = words[i + 1] if i + 1 < len(words) else None
+            if not (target == "/dev/null" or (w == ">&" and target in ("1", "2"))):
+                return None
+            if cur and cur[-1].isdigit():
+                cur.pop()                 # the 2 of 2>/dev/null
+            i += 1
+        elif w and set(w) <= set("|&;<>()"):
+            return None
+        else:
+            cur.append(w)
+        i += 1
+    if not cur:
+        return None
+    segments.append(cur)
+    return segments
+
+
+def _bad_option(cmd, args):
+    for opt in BAD_OPTIONS.get(cmd, ()):
+        for a in args:
+            if len(opt) == 2 and a.startswith("-") and not a.startswith("--") and opt[1] in a[1:]:
+                return True
+            if len(opt) > 2 and a.startswith(opt):
+                return True
+    return False
+
+
+def read_only_git(args):
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "-C" and i + 1 < len(args):
+            i += 2
+        elif args[i] in ("--no-pager", "-P"):
+            i += 1
+        else:
+            return False                  # -c can set a pager or an editor to run
+    if i == len(args) or _bad_option("git", args[i + 1:]):
+        return False
+    sub, rest = args[i], args[i + 1:]
+    if sub in GIT_READ:
+        return True
+    if sub in GIT_LISTS:
+        return all(a in GIT_LISTS[sub] for a in rest)
+    return sub == "stash" and rest[:1] in (["list"], ["show"])
+
+
+def segment_level(words):
+    """The lowest approval level at which one simple command runs unasked: 2, 3 or 4."""
+    cmd, args = words[0], words[1:]
+    if cmd == "cd":
+        return 2 if len(args) <= 1 else 4
+    if cmd in LOOK_COMMANDS:
+        return 2 if not _bad_option(cmd, args) else 4
+    if cmd == "sed":
+        opts = [a for a in args if a.startswith("-")]
+        rest = [a for a in args if not a.startswith("-")]
+        if set(opts) <= {"-n", "--quiet", "--silent", "-E", "-r", "-s"} and rest and SED_PRINT.fullmatch(rest[0]):
+            return 2
+        return 4
+    if cmd in READ_COMMANDS:
+        return 3 if not _bad_option(cmd, args) else 4
+    if cmd == "git":
+        return 3 if read_only_git(args) else 4
+    if cmd == "systemctl":
+        rest = [a for a in args if a not in ("--user", "--no-pager", "--full", "-l", "--all", "-a")]
+        return 3 if rest and rest[0] in SYSTEMCTL_READ else 4
+    if cmd == "journalctl":
+        return 3 if not _bad_option(cmd, args) else 4
+    return 4
+
+
+def command_level(command):
+    """The lowest approval level at which a shell command runs without a question.
+
+    2: only looks at files. 3: read-only. 4: anything else. 5 (asked at
+    every level): not read-only, and mentions sudo, git push or rm -r."""
+    segments = shell_segments(command or "")
+    level = max(segment_level(s) for s in segments) if segments else 4
+    if level == 4 and REFUSED_MENTION.search(command or ""):
+        return 5
+    return level
+
+
+def refused(command):
+    """sudo, git push or rm -r as a command in its own right, in a form the
+    deny rules' prefixes miss: `git -C dir push`, `rm -fr`, `ls && sudo x`."""
+    for words in shell_segments(command or "") or []:
+        cmd, args = words[0], words[1:]
+        if cmd == "sudo":
+            return True
+        if cmd == "git":
+            subs = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in ("-C", "-c"))]
+            if subs[:1] == ["push"]:
+                return True
+        if cmd == "rm" and any(a == "--recursive" or (a.startswith("-") and not a.startswith("--")
+                                                       and ("r" in a or "R" in a)) for a in args):
+            return True
+    return False
+
+
+def auto_decision(req, level):
+    """The answer to a permission request that needn't be asked, or None to ask.
+
+    Claude Code has already applied the deny rules and allowed what the
+    --allowedTools let through; what's left comes here."""
+    tool = req.get("tool_name")
+    inp = req.get("input") or {}
+    if tool == "Bash" and refused(inp.get("command")):
+        return {"behavior": "deny", "message": "Refused: sudo, git push and recursive rm never run from "
+                                               "Jarvis, at any approval level. Don't try another way round."}
+    if level <= 1:
+        return None
+    if tool == "Bash":
+        allow = command_level(inp.get("command")) <= level
+    elif tool in ("WebFetch", "WebSearch"):
+        allow = level >= 3
+    else:
+        allow = level >= 4
+    return {"behavior": "allow", "updatedInput": inp} if allow else None
+
+
 def answer_pending(confirm_id, heard=None, decision=None):
     """Called from /api/answer or Stop. Returns what was decided, or None if stale."""
     with _pending["lock"]:
@@ -660,10 +876,28 @@ def ask_permission(req, speaker, chunker, emit, confirms):
     return response
 
 
+def desk_allow_rules():
+    """The non-shell rules the desk settings allow outright (user and project).
+    Level 1 asks about each: an ask rule outranks an allow rule."""
+    rules = []
+    for path in (CLAUDE_SETTINGS, os.path.join(REPO, ".claude", "settings.json"),
+                 os.path.join(REPO, ".claude", "settings.local.json")):
+        try:
+            with open(path) as fh:
+                allow = (json.load(fh).get("permissions") or {}).get("allow") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        rules += [r for r in allow if isinstance(r, str) and not r.startswith("Bash") and r not in rules]
+    return rules
+
+
 def turn_command(state):
     """The claude command line for one voice turn, from the saved settings."""
+    ask = ASK_RULES
+    if approval_level(state) == 1:
+        ask = ASK_RULES + ASK_EVERYTHING + [r for r in desk_allow_rules() if r not in ASK_EVERYTHING]
     settings = {"disableAllHooks": True,
-                "permissions": {"ask": ASK_RULES, "deny": DENY_RULES}}
+                "permissions": {"ask": ask, "deny": DENY_RULES}}
     cmd = [CLAUDE, "-p",
            "--input-format", "stream-json",
            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -745,11 +979,21 @@ def run_turn(text, emit, speak=True):
             if kind == "control_request":
                 req = ev.get("request") or {}
                 if req.get("subtype") == "can_use_tool":
-                    # The turn clock stops while waiting for an answer.
-                    killer.cancel()
-                    response = ask_permission(req, speaker, chunker, emit, confirms)
-                    killer = threading.Timer(TURN_TIMEOUT, lambda: _kill(proc))
-                    killer.start()
+                    response = auto_decision(req, approval_level(state))
+                    if response:
+                        # Logged like an answer, so what ran unasked can be checked later.
+                        detail = describe_request(req)[1]
+                        confirms.append({"tool": req.get("tool_name"), "detail": detail,
+                                         "verdict": "auto-" + response["behavior"],
+                                         "level": approval_level(state)})
+                        sys.stderr.write("permission: level %d, %s %s: %s\n" % (
+                            approval_level(state), response["behavior"], req.get("tool_name"), detail[:200]))
+                    else:
+                        # The turn clock stops while waiting for an answer.
+                        killer.cancel()
+                        response = ask_permission(req, speaker, chunker, emit, confirms)
+                        killer = threading.Timer(TURN_TIMEOUT, lambda: _kill(proc))
+                        killer.start()
                     send({"type": "control_response",
                           "response": {"subtype": "success", "request_id": ev.get("request_id"),
                                        "response": response}})
@@ -1286,6 +1530,10 @@ _COMMANDS = [
               r"(?:the )?(opus|sonnet|fable|haiku|default)(?: model)?"),
     ("effort", r"(?:set |change |switch )?(?:the )?effort(?: level)? (?:to )?(low|medium|high|extra high|max|maximum|default)|"
                r"(?:use |switch to )?(low|medium|high|extra high|max|maximum|default) effort"),
+    ("approval", r"(?:set |change |switch |use )?(?:the |my )?approval(?:s|'s)?(?: level)?(?: to| at)? (?P<n>one|two|three|four|[1-4]|won|too|free|fore)|"
+                 r"(?:use )?level (?P<m>one|two|three|four|[1-4]|won|too|free|fore) approval(?:s|'s)?|"
+                 r"(?P<p1>ask (?:me )?(?:for|about|before) everything)|(?P<p2>(?:standard|normal|default) approval(?:s|'s)?)|"
+                 r"(?P<p3>(?:only )?ask (?:me )?(?:before|about|for) changes)|(?P<p4>ask (?:me )?nothing)"),
     ("usage", r"usage|(?:what(?:'s| is) )?(?:my|the) usage|how much (?:have i|did i) (?:used|use|spent|spend)(?: today| this week)?|"
               r"how much (?:has|is) (?:this|it) cost(?:ing)?(?: me)?"),
     ("status", r"(?:what|which) chat (?:is this|am i (?:in|on))|(?:what|which) model (?:is this|are you(?: using| on)?|am i (?:using|on))|"
@@ -1294,10 +1542,18 @@ _COMMANDS = [
                r"(?:open|resume|continue|reopen) (?:the |my )?(?P<q2>.+?) (?:chat|conversation)"),
 ]
 _COMMANDS = [(name, re.compile(r"(?:%s)" % pattern)) for name, pattern in _COMMANDS]
+_APPROVAL_WORDS = {"one": 1, "won": 1, "two": 2, "too": 2, "three": 3, "free": 3, "four": 4, "fore": 4,
+                   "1": 1, "2": 2, "3": 3, "4": 4}
+# What each level means, said when it's chosen.
+APPROVAL_SPOKEN = {1: "I'll ask before everything, file reads included.",
+                   2: "Standard: I'll ask before shell commands and the web, except a quick look at a file.",
+                   3: "I'll only ask before anything that changes things.",
+                   4: "I won't ask at all. Sudo, git push and recursive delete are still refused."}
 
 HELP_TEXT = ("Here's what you can say, on its own. New chat. Compact this chat. List my chats. "
              "Switch to the, then a word from its name, chat. Or go back to the last chat. "
              "Use Sonnet, Opus, Fable, Haiku, or the default model. Set effort to low, medium, high or max. "
+             "Set approvals to one, two, three or four: one asks before everything, four asks nothing. "
              "How much have I used. Which chat is this. And voice commands, for this list again. "
              "When I ask a question, say yes or no. Anything else goes to Claude, "
              "and the hang-up button ends me.")
@@ -1326,6 +1582,9 @@ def voice_command(text):
             return name, _MODEL_WORDS[m.group(1)]
         if name == "effort":
             return name, _EFFORT_WORDS[m.group(1) or m.group(2)]
+        if name == "approval":
+            n = m.group("n") or m.group("m")
+            return name, _APPROVAL_WORDS[n] if n else next(int(k[1]) for k in ("p1", "p2", "p3", "p4") if m.group(k))
         if name == "switch":
             q = (m.group("q") or m.group("q2") or "").strip()
             if q in ("new", "a new", "fresh", "a fresh"):
@@ -1513,6 +1772,9 @@ def run_command(command, emit):
         elif name == "effort":
             update_state(lambda s: s.__setitem__("effort", arg))
             speaker.say("Effort set to %s." % (dict(EFFORTS)[arg].lower() if arg else "the default, " + VOICE_EFFORT))
+        elif name == "approval":
+            update_state(lambda s: s.__setitem__("approval", arg))
+            speaker.say("Approval level %d. %s" % (arg, APPROVAL_SPOKEN[arg]))
         elif name == "usage":
             u = usage_summary()
             bits = ["Today, %d messages, about %s." % (u["today"]["turns"], _spoken_money(u["today"]["cost"])),
@@ -1528,7 +1790,8 @@ def run_command(command, emit):
                 model = "the default, %s" % (desk_defaults()[0] or "Claude Code's own").replace("[1m]", "")
             size = _spoken_tokens((chat or {}).get("context"))
             speaker.say(("This chat is %s%s. " % (chat["title"].rstrip(".?!"), ", at %s" % size if size else "") if chat
-                         else "This is a new chat. ") + "The model is %s." % model)
+                         else "This is a new chat. ") + "The model is %s, and approvals are at level %d." % (
+                             model, approval_level(state)))
     finally:
         speaker.close()
     sys.stderr.write("command: %s %s%s\n" % (name, arg if arg is not None else "",
@@ -1707,13 +1970,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": str(exc)})
                 return
             if path.endswith("/api/settings"):
-                # Model and effort for the next turn onwards, in whichever chat.
-                allowed = {"model": {k for k, _ in MODELS}, "effort": {k for k, _ in EFFORTS}}
+                # Model, effort and approval level for the next turn onwards, in whichever chat.
+                allowed = {"model": {k for k, _ in MODELS}, "effort": {k for k, _ in EFFORTS},
+                           "approval": {str(n) for n, _, _ in APPROVALS}}
                 bad = [k for k in allowed if k in payload and str(payload[k] or "") not in allowed[k]]
                 if bad:
                     self._json(400, {"error": "unknown %s: %s" % (bad[0], payload[bad[0]])})
                     return
-                update_state(lambda s: s.update({k: str(payload[k] or "") for k in allowed if k in payload}))
+                update_state(lambda s: s.update({k: int(payload[k]) if k == "approval" else str(payload[k] or "")
+                                                 for k in allowed if k in payload}))
                 sys.stderr.write("settings: %s\n" % json.dumps({k: payload[k] for k in allowed if k in payload}))
                 self._json(200, settings_view())
             elif path.endswith("/api/chats/open"):
@@ -1928,6 +2193,7 @@ button.small { font:inherit; font-size:14px; background:var(--panel); color:var(
 <div class="row" style="margin-top:8px">
   <select id="model" hidden title="Model for the next message"></select>
   <select id="effort" hidden title="Effort for the next message"></select>
+  <select id="approval" hidden title="What Jarvis asks before doing"></select>
   <button class="small" id="chats" hidden title="Past chats, and every session by folder">Chats</button>
 </div>
 <div id="chatinfo"></div>
@@ -2593,6 +2859,18 @@ function fillSettings(s) {
     sel.title = name[0].toUpperCase() + name.slice(1) + ' for the next message' + (def ? '; default: ' + def : '');
     sel.hidden = false;
   }
+  // Approval levels (16 Oct 2026): what's asked about before it runs. Older servers don't send them.
+  if (s.approvals) {
+    const sel = $('#approval'); sel.innerHTML = '';
+    for (const o of s.approvals) {
+      const e = document.createElement('option'); e.value = o.id;
+      e.textContent = o.id + ': ' + o.label; e.title = o.detail;
+      e.selected = String(o.id) === String(s.approval); sel.appendChild(e);
+    }
+    const cur = s.approvals.find(o => String(o.id) === String(s.approval));
+    sel.title = 'Approvals: ' + (cur ? cur.detail : '');
+    sel.hidden = false;
+  }
 }
 // A spoken command ("new chat", "use sonnet"): the chat or the settings may
 // have changed, so read them back.
@@ -2604,6 +2882,14 @@ async function afterCommand(ev) {
   } catch (e) {}
 }
 function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+$('#approval').onchange = async e => {
+  try {
+    const s = await api('settings', { approval: Number(e.target.value) });
+    fillSettings(s);
+    add('tool', 'from the next message: approvals ' + $('#approval').selectedOptions[0].textContent);
+    dbg('settings', { approval: s.approval });
+  } catch (err) { add('err', 'Settings: ' + err.message); }
+};
 for (const id of ['#model', '#effort']) $(id).onchange = async e => {
   try {
     const s = await api('settings', { [id.slice(1)]: e.target.value });

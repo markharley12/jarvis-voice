@@ -45,6 +45,24 @@ Every question is spoken using the tool's own description ("check which files
 have changed"), so each yes means one thing. If nothing is said within two
 minutes, the answer is no.
 
+That table is approval level 2, **Standard**, the default, with one more thing
+that just happens: a shell command that only looks at a file (`cat`, `head`,
+`tail`, `grep`, `ls`, `wc`, `sed -n 10,20p`, piped or chained together). Three
+other levels can be chosen in Settings or by saying "set approvals to three":
+
+| Level | Just happens | Asked out loud |
+| ----- | ------------ | -------------- |
+| 1. Ask for everything | Nothing | Every file read and edit, shell command, web lookup, and anything the desk settings allow outright |
+| 2. Standard | As in the table above, plus a look at a file | Other shell commands, the web |
+| 3. Ask before changes | Also read-only shell commands (`git status`, `find`, `journalctl`...) and the web | Anything that changes things |
+| 4. Ask nothing | Everything else | A command that hides `sudo`, `git push` or `rm -r` (`bash -c "sudo ..."`) |
+
+`sudo`, `git push` and recursive `rm` are refused at every level, including
+forms the deny rules' prefixes miss (`git -C dir push`, `rm -fr`). A command
+the read-only check can't follow (substitution, redirects to a file, a
+command it doesn't know) is treated as one that changes things. Everything
+that ran without a question is in the turn log as `auto-allow`.
+
 ## Parts
 
 | Part | Where | Notes |
@@ -135,7 +153,7 @@ answer. After a reply the mic reopens by itself for a couple of seconds
 Also in the app: chats (new, rename, carry on an old one), a read-only browser
 of every Claude Code session on the computer, a text box, Yes/No buttons,
 model and effort, usage and cost, `/compact`, voice commands ("new chat",
-"switch to the holiday chat", "use sonnet", "voice commands" for the list),
+"switch to the holiday chat", "use sonnet", "set approvals to three", "voice commands" for the list),
 and a floating bubble.
 
 Inside the app:

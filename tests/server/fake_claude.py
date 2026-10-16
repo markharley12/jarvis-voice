@@ -85,9 +85,12 @@ def main():
         # A permission request, the way Claude Code sends one under
         # --permission-prompt-tool stdio; the server asks on the phone and
         # writes the answer back on stdin as a control_response.
+        # "ask me: <command>" asks about that command instead (approval levels).
+        command = re.search(r"ask me: (.+)$", str(message.get("content")))
         sys.stdout.write(json.dumps({"type": "control_request", "request_id": "perm1", "request": {
             "subtype": "can_use_tool", "tool_name": "Bash",
-            "input": {"command": "true", "description": "run a harmless test command"}}}) + "\n")
+            "input": {"command": command.group(1) if command else "true",
+                      "description": "run a harmless test command"}}}) + "\n")
         sys.stdout.flush()
         for line in sys.stdin:
             j = json.loads(line)

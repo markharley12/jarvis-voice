@@ -714,6 +714,12 @@ class MainActivity : Activity() {
         sheet.row("Effort", if (s == null) pc else null, icon = "◔", accent = Palette.VIOLET, value = s?.effortLabel()) {
             s?.let { pick("Effort", it.efforts.map { e -> e.id to (if (e.id.isEmpty()) byDefault(it.defaultEffort) else e.label) }, it.effort) { id -> setModel(effort = id) } }
         }
+        if (s == null || s.approvals.isNotEmpty()) {
+            sheet.row("Approvals", if (s == null) pc else s.approvals.firstOrNull { it.id == s.approval }?.detail,
+                icon = "✓", accent = Palette.VIOLET, value = s?.approvalLabel()) {
+                s?.let { pickApproval(it) }
+            }
+        }
 
         sheet.section("Listening")
         sheet.row("Listen after a reply", "Opens the mic so you can answer straight away", icon = "◉",
@@ -753,7 +759,9 @@ class MainActivity : Activity() {
                 "“Go back to the last chat”" to "The one before this"),
             "Claude" to listOf(
                 "“Use Sonnet”" to "Or Opus, Fable, Haiku, the default model",
-                "“Set effort to high”" to "Or low, medium, max"),
+                "“Set effort to high”" to "Or low, medium, max",
+                "“Set approvals to three”" to "1 asks before everything, 4 asks nothing",
+                "“Ask for everything”, “Ask nothing”" to "Levels 1 and 4 by name"),
             "Checking" to listOf(
                 "“How much have I used?”" to "Today, this week, this chat",
                 "“Which chat is this?”" to "Its name, size and model"),
@@ -774,6 +782,18 @@ class MainActivity : Activity() {
     private fun pick(title: String, options: List<Pair<String, String>>, current: String, chosen: (String) -> Unit) {
         val sheet = Sheet(this, title, back = { settings() })
         for ((id, label) in options) sheet.row(label, selected = id == current, chevron = false) { chosen(id) }
+        sheet.show()
+    }
+
+    /** The four approval levels, each with what it means underneath. */
+    private fun pickApproval(s: Settings) {
+        val sheet = Sheet(this, "Approvals", "What Jarvis asks before doing", back = { settings() })
+        for (a in s.approvals) sheet.row("${a.id}: ${a.label}", a.detail, selected = a.id == s.approval, chevron = false) {
+            call({ c -> c.setSettings(approval = a.id) }) { now ->
+                status.text = "Approvals: ${now.approvalLabel()}"
+                Bus.line("tool", "from the next message: approvals ${now.approvalLabel()}")
+            }
+        }
         sheet.show()
     }
 

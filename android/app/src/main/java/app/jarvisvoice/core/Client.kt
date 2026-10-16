@@ -51,24 +51,30 @@ data class WakeResult(val hit: Boolean, val score: Double)
 
 class HttpError(val code: Int, message: String) : Exception(message)
 
-/** A choice the server offers (a model or an effort level). */
-data class Choice(val id: String, val label: String)
+/** A choice the server offers (a model, an effort level or an approval level). */
+data class Choice(val id: String, val label: String, val detail: String = "")
 
-/** Model and effort as the server holds them ("" = the desk's default, named in [defaultModel]). */
+/**
+ * Model, effort and approval level as the server holds them ("" = the desk's default, named in
+ * [defaultModel]). [approval] is "" and [approvals] empty from a server older than approval levels.
+ */
 data class Settings(val model: String, val effort: String, val models: List<Choice>, val efforts: List<Choice>,
-                    val defaultModel: String, val defaultEffort: String) {
+                    val defaultModel: String, val defaultEffort: String,
+                    val approval: String = "", val approvals: List<Choice> = emptyList()) {
     fun modelLabel(): String = if (model.isEmpty()) "Default" + (if (defaultModel.isNotEmpty()) " ($defaultModel)" else "")
         else models.firstOrNull { it.id == model }?.label ?: model
     fun effortLabel(): String = if (effort.isEmpty()) "Default" + (if (defaultEffort.isNotEmpty()) " ($defaultEffort)" else "")
         else efforts.firstOrNull { it.id == effort }?.label ?: effort
+    fun approvalLabel(): String = approvals.firstOrNull { it.id == approval }?.let { "${it.id}: ${it.label}" } ?: approval
 
     companion object {
         fun parse(j: JSONObject): Settings {
             fun choices(a: JSONArray?) = (0 until (a?.length() ?: 0)).map {
-                val o = a!!.getJSONObject(it); Choice(o.optString("id"), o.optString("label"))
+                val o = a!!.getJSONObject(it); Choice(o.optString("id"), o.optString("label"), o.optString("detail"))
             }
             return Settings(j.optString("model"), j.optString("effort"), choices(j.optJSONArray("models")),
-                choices(j.optJSONArray("efforts")), j.optString("default_model"), j.optString("default_effort"))
+                choices(j.optJSONArray("efforts")), j.optString("default_model"), j.optString("default_effort"),
+                j.optString("approval"), choices(j.optJSONArray("approvals")))
         }
     }
 }
@@ -140,11 +146,12 @@ class Client(base: String) {
 
     fun settings(): Settings = Settings.parse(state().getJSONObject("settings"))
 
-    /** Change the model and/or effort ("" = Default). Returns the settings now in force. */
-    fun setSettings(model: String? = null, effort: String? = null): Settings {
+    /** Change the model, effort ("" = Default) and/or approval level ("1" to "4"). Returns the settings now in force. */
+    fun setSettings(model: String? = null, effort: String? = null, approval: String? = null): Settings {
         val j = JSONObject()
         if (model != null) j.put("model", model)
         if (effort != null) j.put("effort", effort)
+        if (approval != null) j.put("approval", approval)
         return Settings.parse(postJson("/api/settings", j, 10_000))
     }
 

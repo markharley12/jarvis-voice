@@ -171,4 +171,18 @@ class CoreTest {
         assertEquals(TurnEvent.Ping, TurnEvent.parse("""{"type": "ping"}"""))
         assertTrue(TurnEvent.parse("""{"type": "new-thing"}""") is TurnEvent.Unknown)
     }
+
+    @Test fun parse_settings_with_and_without_approval_levels() {
+        val s = Settings.parse(org.json.JSONObject("""{"model": "", "effort": "low", "models": [], "efforts": [],
+            "default_model": "opus", "default_effort": "medium", "approval": 3, "approvals": [
+            {"id": 1, "label": "Ask for everything", "detail": "Every file read"},
+            {"id": 3, "label": "Ask before changes", "detail": "Read-only just happens"}]}"""))
+        assertEquals("3", s.approval)
+        assertEquals("3: Ask before changes", s.approvalLabel())
+        assertEquals("Every file read", s.approvals[0].detail)
+        // A server from before approval levels (v0.9): no row, nothing breaks.
+        val old = Settings.parse(org.json.JSONObject("""{"model": "", "effort": "", "models": [], "efforts": []}"""))
+        assertEquals("", old.approval)
+        assertTrue(old.approvals.isEmpty())
+    }
 }

@@ -312,6 +312,105 @@ def test_permission_rules():
         assert gone in vas.DISALLOWED_TOOLS, gone
 
 
+def test_command_levels():
+    """Approval levels (16 Oct 2026, "the amount of things that you ask me,
+    yes or no, is a bit high"): the level at which a shell command stops being
+    asked about. 2 is a look at a file, 3 anything read-only, 4 the rest, and
+    5 is never unasked. Anything the check can't follow counts as the rest."""
+    cases = {
+        2: ["cat notes.md", "head -n 20 Routine/Budget.md", "tail -5 log.txt", "grep -rn holiday .",
+            "ls -la ~/Documents", "wc -l *.md", "grep -n foo a.md | head -5", "ls x 2>/dev/null",
+            "cd /home/mark/Documents/Mark && cat TODO.md", "sed -n '10,40p' notes.md", "tail -n 5 f 2>&1",
+            "grep 'a|b' file", "cat a.md; wc -l a.md"],
+        3: ["git status", "git -C /home/mark/Documents/Mark log --oneline -5", "git diff HEAD~1",
+            "git branch -a", "git remote -v", "git stash list", "date", "find . -name '*.md'",
+            "du -sh Data", "systemctl --user status voice-agent", "journalctl --user -u voice-agent -n 50",
+            "sort names.txt | head", "grep -c x f | sort -n", "jq .model state.json", "echo hello"],
+        4: ["cat a > b", "cat a >> b", "tee out.txt", "python3 Scripts/catch_up.py", "rm notes.md",
+            "git commit -m x", "git branch new-thing", "git tag v1", "git -c core.pager=evil log",
+            "git diff --output=x", "find . -delete", "find . -exec cat {} ;", "sort -o out in",
+            "sort -rno out in", "tail -f log", "journalctl -f", "journalctl --vacuum-size=1G",
+            "echo $(cat x)", "cat `ls`", "ls &", "cat <(ls)", "ls\ncat x", "ls # ; touch x",
+            "sed -i s/a/b/ f", "sed -n 'w out' f", "xargs cat", "FOO=1 cat x", "/bin/cat x",
+            "awk '{print}' f", "ls | xargs touch", "systemctl --user restart voice-agent", "date -s 10:00",
+            "cd a b", "uniq in out", "cat 'unterminated", "", "true"],
+        5: ["bash -c 'sudo reboot'", "find . | xargs rm -r", "eval git push"],
+    }
+    for want, commands in cases.items():
+        for c in commands:
+            assert vas.command_level(c) == want, (c, vas.command_level(c), want)
+
+
+def test_refused_at_every_level():
+    """sudo, git push and rm -r never run, whatever the level, including the
+    forms the deny rules' prefixes miss (`git -C dir push`, `rm -fr`)."""
+    for c in ("sudo true", "git push", "git -C /x push origin main", "git --no-pager push", "rm -fr x",
+              "rm -R x", "rm --recursive x", "rm -r x", "ls && sudo reboot", "cat a | sudo tee b"):
+        assert vas.refused(c), c
+        for level in (1, 2, 3, 4):
+            got = vas.auto_decision({"tool_name": "Bash", "input": {"command": c}}, level)
+            assert got and got["behavior"] == "deny" and "Refused" in got["message"], (c, level, got)
+    for c in ("rm -f x", "git log --grep push", "grep -r sudo .", "git status", "echo rm -r"):
+        assert not vas.refused(c), c
+    for rule in ("Bash(rm -fr:*)", "Bash(rm -R:*)", "Bash(rm --recursive:*)"):
+        assert rule in vas.DENY_RULES, rule
+
+
+def test_auto_decision_by_level():
+    """What each level answers without asking. Level 1 asks about everything,
+    even a look at a file; 4 asks about nothing it can see plainly."""
+    def decide(tool, level, **inp):
+        got = vas.auto_decision({"tool_name": tool, "input": inp}, level)
+        return got["behavior"] if got else "ask"
+
+    table = [  # tool, input, levels 1..4
+        ("Bash", {"command": "cat notes.md"}, ["ask", "allow", "allow", "allow"]),
+        ("Bash", {"command": "git status"}, ["ask", "ask", "allow", "allow"]),
+        ("Bash", {"command": "git commit -m x"}, ["ask", "ask", "ask", "allow"]),
+        ("Bash", {"command": "bash -c 'sudo reboot'"}, ["ask", "ask", "ask", "ask"]),
+        ("WebFetch", {"url": "https://example.com"}, ["ask", "ask", "allow", "allow"]),
+        ("WebSearch", {"query": "weather"}, ["ask", "ask", "allow", "allow"]),
+        ("Edit", {"file_path": "/home/x/.claude/settings.json"}, ["ask", "ask", "ask", "allow"]),
+        ("mcp__claude_ai_Gmail__send_message", {}, ["ask", "ask", "ask", "allow"]),
+    ]
+    for tool, inp, want in table:
+        got = [decide(tool, level, **inp) for level in (1, 2, 3, 4)]
+        assert got == want, (tool, inp, got, want)
+    allowed = vas.auto_decision({"tool_name": "Bash", "input": {"command": "ls"}}, 2)
+    assert allowed["updatedInput"] == {"command": "ls"}, allowed
+    assert vas.approval_level({}) == 2 and vas.approval_level({"approval": 9}) == 2
+    assert vas.approval_level({"approval": 4}) == 4
+
+
+def test_turn_command_approval_levels():
+    """Levels 2-4 run with the same rules (the server answers what it may);
+    level 1 adds ask rules for reads, edits and everything the desk settings
+    allow outright, such as a Gmail tool, since those never reach the server."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump({"model": "opus[1m]", "permissions": {"allow": [
+            "Bash(git status:*)", "mcp__claude_ai_Gmail__search_threads", "Skill(update-config)"]}}, fh)
+    old = vas.CLAUDE_SETTINGS
+    vas.CLAUDE_SETTINGS = fh.name
+
+    def ask(state):
+        cmd = vas.turn_command(state)
+        return json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
+
+    try:
+        for level in (2, 3, 4):
+            assert ask({"approval": level}) == {"ask": vas.ASK_RULES, "deny": vas.DENY_RULES}, level
+        assert ask({}) == ask({"approval": 2})
+        rules = ask({"approval": 1})
+        assert rules["deny"] == vas.DENY_RULES
+        for need in vas.ASK_RULES + ["Read", "Glob", "Grep", "Edit", "Write", "Skill",
+                                     "mcp__claude_ai_Gmail__search_threads", "Skill(update-config)"]:
+            assert need in rules["ask"], need
+        assert "Bash(git status:*)" not in rules["ask"], "Bash is already asked about as a whole"
+    finally:
+        vas.CLAUDE_SETTINGS = old
+        os.unlink(fh.name)
+
+
 def test_page_constants():
     """Guards on numbers that were each set by a failure."""
     page = vas.PAGE
@@ -704,6 +803,64 @@ def test_question_answered_by_a_button(srv):
     assert [e for e in events if e["type"] == "confirmed"][0]["verdict"] == "yes"
     assert any(e["type"] == "say" and "You said yes" in e["text"] for e in events), events
     assert srv.turns()[-1]["confirms"][0]["verdict"] == "yes"
+
+
+def test_approval_levels(srv):
+    """Approval levels end to end (16 Oct 2026): chosen in Settings or by
+    voice, kept for the next turn, and Claude Code's permission request is
+    answered without a question when the level allows it, logged as auto."""
+    def said(events):
+        return " ".join(e["text"] for e in events if e["type"] == "say")
+
+    srv.post("/voice/api/new")
+    view = srv.get("/voice/api/state")["settings"]
+    assert view["approval"] == 2 and [a["id"] for a in view["approvals"]] == [1, 2, 3, 4], view
+    for bad in ({"approval": 5}, {"approval": 0}, {"approval": "high"}, {"approval": True}):
+        code, _ = srv.post("/voice/api/settings", json_body(bad))
+        assert code == 400, bad
+
+    # Level 2: a look at a file just runs, logged as auto-allow; git status is asked.
+    events = text_turn(srv, "please ask me: cat notes.md")
+    assert not [e for e in events if e["type"] == "confirm"] and "You said yes" in said(events), events
+    assert srv.turns()[-1]["confirms"] == [{"tool": "Bash", "detail": "cat notes.md", "verdict": "auto-allow",
+                                            "level": 2}], srv.turns()[-1]
+    # Refused at every level, with no question.
+    code, body = srv.post("/voice/api/settings", json_body({"approval": "4"}))
+    assert code == 200 and body["approval"] == 4, (code, body)
+    events = text_turn(srv, "please ask me: git -C . push")
+    assert not [e for e in events if e["type"] == "confirm"] and "You said no" in said(events), events
+    assert srv.turns()[-1]["confirms"][0]["verdict"] == "auto-deny"
+    events = text_turn(srv, "please ask me: git commit -m tidy")
+    assert "You said yes" in said(events), events
+
+    # By voice; level 1 asks even about a look at a file.
+    vc = vas.voice_command
+    assert vc("Set approvals to three.") == ("approval", 3) and vc("Approval level 1") == ("approval", 1)
+    assert vc("ask for everything") == ("approval", 1) and vc("Ask nothing.") == ("approval", 4)
+    assert vc("Standard approvals") == ("approval", 2) and vc("only ask before changes") == ("approval", 3)
+    assert vc("set approvals to too") == ("approval", 2) and vc("level four approvals") == ("approval", 4)
+    for normal in ("level four", "ask nothing about the budget", "what approvals do I need for the loan",
+                   "set approvals to"):
+        assert vc(normal) is None, normal
+    events = text_turn(srv, "Ask for everything.")
+    assert "Approval level 1" in said(events) and srv.get("/voice/api/state")["settings"]["approval"] == 1, events
+    assert "level 1" in said(text_turn(srv, "Which chat is this?"))
+    calls = len(srv.fake_calls())
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=60)
+    conn.request("POST", "/voice/api/turn", body=json.dumps({"text": "please ask me: cat notes.md"}),
+                 headers={"X-Voice-Agent": "1", "Content-Type": "application/json"})
+    resp, asked = conn.getresponse(), []
+    for line in resp:
+        ev = json.loads(line) if line.strip() else None
+        if ev and ev["type"] == "confirm":
+            asked.append(ev)
+            srv.post("/voice/api/answer", json_body({"id": ev["id"], "decision": "no"}))
+    conn.close()
+    assert len(asked) == 1 and asked[0]["detail"] == "cat notes.md", asked
+    argv = srv.fake_calls()[calls]["argv"]
+    assert "Read" in json.loads(argv[argv.index("--settings") + 1])["permissions"]["ask"], argv
+    srv.post("/voice/api/settings", json_body({"approval": 2}))
 
 
 def test_compact_the_chat(srv):
