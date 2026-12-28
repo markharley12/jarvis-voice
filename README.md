@@ -70,6 +70,7 @@ that ran without a question is in the turn log as `auto-allow`.
 | Server | `server/voice_agent_server.py` | Python 3, standard library only. Serves the API, the web page, and runs `claude -p` per turn |
 | Wake word worker | `server/wake_word_worker.py` | [openWakeWord](https://github.com/dscripka/openWakeWord) in its own venv, run by the server |
 | Phone questions | `server/phone-question.py`, `phone_questions.py`, `phone_answers.py` | The command, the store, and the sessions that act on answers |
+| Builder | `server/builder.py`, `jarvis-builder.service` | Builds small features from the queue, after a yes on the phone |
 | Inbox | `server/inbox.py`, `jarvis-inbox.service`, `jarvis-inbox.timer` | Picks up notes saved from Claude chats and hands them to other apps |
 | Setup | `server/setup.sh`, `server/voice-agent.service` | Builds whisper.cpp, installs a systemd user service, adds the `/voice` tailnet mount |
 | Android app | `android/` | Kotlin, no AndroidX, min Android 10 (API 29) |
@@ -182,7 +183,9 @@ with a `Repo:` line naming the project. With `feature_queue` in the settings, it
 is added to that Markdown file, under the project's heading, for you or a later
 Claude session to pick up. Jarvis judges it small or large (or takes the note's
 `Size:` line), and a [phone question](#phone-questions) tells you and lets you
-correct that. Jarvis never starts building one. In a git repo the addition is
+correct that. Nothing is built unless you set up [the builder](#building-small-features).
+A note with a `Replaces:` line, the heading of an entry already there, takes
+that entry's place. In a git repo the addition is
 committed, unless the file had uncommitted changes. Put the file in your
 working folder, so your reply can change it, and somewhere private.
 
@@ -205,6 +208,35 @@ shell, web or files, and nothing in Drive is changed or deleted. The script,
 not a session, writes the feature queue. Notes that
 have been dealt with are remembered in `inbox.json` in the state folder,
 readable only by you. That file keeps each note's text.
+
+### Building small features
+
+Optional. For the projects you list, `server/builder.py` asks on the phone
+whether to build each small feature in the queue. On a yes it builds it, serves
+a trial copy on your tailnet and asks again: *go live*, *drop it*, or what to
+change. *Undo it* takes a live one out again. It never pushes.
+
+**What keeps it in bounds**
+
+- The Claude session edits a copy of the project with file tools only: no shell,
+  web or connectors, no files outside the copy, and some files it can't change
+  (`package.json`, `.git*`, `.claude/`, and any you list as `protected`).
+- The project's checks run in a [bubblewrap](https://github.com/containers/bubblewrap)
+  sandbox with no network and no home folder. A second session, with no tools,
+  reads the change for anything the request didn't ask for. Either sends it
+  back, three times at most.
+- The trial runs in the same kind of sandbox, with a copy of the app's data.
+- Your project's folder is touched only by *go live* and *undo it*, each one commit.
+
+**Going live means running code nobody has read line by line**, as you, on your
+computer. The limits above end there, so list only projects with good checks,
+and try each feature first.
+
+The settings are in `~/.config/jarvis/builder.json`; the format, with an example, is
+at the top of `builder.py`. `server/setup.sh builder` installs the service, and
+`builder.py list` shows how far each feature got. A build stops after an hour.
+If the computer goes off, it carries on when it is next on, and asks after the
+second time.
 
 ### Handing a note to an app
 
@@ -269,6 +301,8 @@ All optional, set in the environment (the service template sets the first two).
 | `VOICE_AGENT_WAKE_PYTHON` | `~/.venvs/wakeword/bin/python3` | The wake-word venv |
 | `VOICE_AGENT_STATE_DIR` | `~/.claude/voice-agent` | Chats, settings and the turn log |
 | `VOICE_AGENT_ANSWER_COMMIT` | `1` | `0` leaves the edits from phone answers uncommitted |
+| `JARVIS_BUILDER_CONFIG` | `~/.config/jarvis/builder.json` | The [builder](#building-small-features) settings |
+| `JARVIS_BUILDS_DIR` | `~/.local/share/jarvis/builds` | Where it keeps its copies |
 | `JARVIS_INBOX_CONFIG` | `~/.config/jarvis/inbox.json` | The [inbox](#inbox) settings |
 | `WAKE_THRESHOLD` | `0.5` | openWakeWord score that counts as "Hey Jarvis" |
 

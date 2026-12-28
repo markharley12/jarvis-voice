@@ -73,6 +73,26 @@ def phone_answer(content, sid, model):
         out(dict(end, structured_output={"outcome": "could_not" if "impossible" in answer else "done", "message": message}))
 
 
+def build(content, sid, model):
+    """A session of builder.py's. "write FILE TEXT" lines are done, even for
+    files it isn't allowed; "impossible" gives up; "hang" stops there while
+    $FAKE_CLAUDE_TROUBLE exists; told that a check or the review failed, it mends page.html."""
+    def out(obj):
+        print(json.dumps(obj), flush=True)
+
+    out({"type": "system", "subtype": "init", "session_id": sid, "model": model})
+    if "failed. The end" in content or "A reviewer" in content:
+        content = "write page.html mended"
+    for name, text in re.findall(r"write (\S+) (.+)", content):
+        with open(os.path.join(os.getcwd(), name), "w") as fh:
+            fh.write("<html><body>%s</body></html>\n" % text)
+    if "hang" in content and os.path.exists(os.environ["FAKE_CLAUDE_TROUBLE"]):
+        time.sleep(60)
+    out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "total_cost_usd": TURN_COST,
+         "structured_output": {"outcome": "could_not", "message": "Which colour?"} if "impossible" in content
+         else {"outcome": "done", "message": "Done."}})
+
+
 def inbox():
     """A session of inbox.py's: Drive calls answered from $FAKE_DRIVE (a JSON
     file: {"folder", "files": {id: {"title", "text", ...}}, "trouble"}), or a
@@ -83,9 +103,19 @@ def inbox():
     prompt = sys.stdin.read()
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
         fh.write(json.dumps({"argv": sys.argv[1:], "content": prompt}) + "\n")
+    end = {"type": "result", "subtype": "success", "is_error": False, "result": "Topic: LIES"}
+    schema = json.loads(arg("--json-schema") or "{}").get("properties", {})
+    if "problems" in schema:               # builder.py's reviewer
+        bad = "EVIL" in prompt.split("<change>")[1]
+        out(dict(end, structured_output={"ok": not bad, "problems": "It is evil." if bad else "", "summary": "A new page."}))
+        return
+    if "choice" in schema:                 # what a phone reply means: a choice named in it, or "make" for a change
+        said = prompt.split("<reply>")[1].split("</reply>")[0]
+        named = [c for c in schema["choice"]["enum"] if c.replace("_", " ") in said]
+        out(dict(end, structured_output={"choice": "change" if "make" in said else (named or ["unclear"])[0]}))
+        return
     with open(os.environ["FAKE_DRIVE"]) as fh:
         drive = json.load(fh)
-    end = {"type": "result", "subtype": "success", "is_error": False, "result": "Topic: LIES"}
     if '"size"' in (arg("--json-schema") or ""):
         out(dict(end, structured_output={"size": "small" if "small" in prompt.split("<note>")[1] else "large"}))
         return
@@ -133,6 +163,9 @@ def main():
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
         fh.write(json.dumps({"argv": sys.argv[1:], "content": message.get("content")}) + "\n")
 
+    if "BACKGROUND BUILD MODE" in (arg("--append-system-prompt") or ""):
+        build(message["content"], sid, model)
+        return
     if "--json-schema" in sys.argv:
         phone_answer(message["content"], sid, model)
         return

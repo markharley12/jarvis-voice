@@ -1554,6 +1554,22 @@ def test_inbox_feature_size_and_long_title():
         assert len(q["question"]) <= 300 and "small job" in q["question"], q
 
 
+def test_inbox_feature_replaces_an_earlier_one():
+    """"Replaces:" swaps the one entry with that heading; if there isn't exactly one, both are kept and it says so."""
+    with inbox() as box:
+        path = os.path.join(box.state, "queue.md")
+        box.write("conf.json", dict(json.load(open(os.path.join(box.state, "conf.json"))), feature_queue=path))
+        box.add("note-aaaaaaaa", FEATURE)
+        box.run()
+        box.add("note-bbbbbbbb", FEATURE.replace("Dark mode", "Night mode").replace("Saved:", "Replaces: dark  mode\nSaved:"))
+        assert "couldn't tell" not in box.run()
+        text = open(path).read()
+        assert "### Night mode" in text and "Dark mode" not in text and "Replaces" not in text and text.count("## rabbit") == 1, text
+        box.add("note-cccccccc", FEATURE.replace("Dark mode", "Sepia").replace("Saved:", "Replaces: something else\nSaved:"))
+        assert "couldn't tell which" in box.run()
+        assert "### Night mode" in open(path).read() and "### Sepia" in open(path).read()
+
+
 def test_inbox_feature_without_a_queue_is_kept():
     with inbox() as box:
         box.add("note-aaaaaaaa", FEATURE)
@@ -1568,6 +1584,11 @@ def test_inbox_file_never_overwritten_when_broken():
             fh.write("{oops")
         assert "isn't valid JSON" in box.run(ok=False)
         assert open(os.path.join(box.state, "inbox.json")).read() == "{oops"
+
+
+# ---------------------------------------------------------------- the builder
+import test_builder                         # noqa: E402
+globals().update({n: f for n, f in vars(test_builder).items() if n.startswith("test_")})
 
 
 # ---------------------------------------------------------------- runner

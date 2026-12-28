@@ -142,7 +142,7 @@ def commit(repo, edited, dirty_before, question, prefix="Phone answer: "):
 
 # ---------------------------------------------------------------- one session
 
-def run_claude(cmd, repo, content, on_edit):
+def run_claude(cmd, repo, content, on_edit, timeout=None):
     """Run one session to its end. on_edit(path, ok) is called when it sets
     out to edit a file, and again with ok=False if that edit didn't happen."""
     errfile = tempfile.TemporaryFile(mode="w+")
@@ -164,7 +164,7 @@ def run_claude(cmd, repo, content, on_edit):
 
     out = {"result": None, "session": None, "model": None, "refused": []}
     edits = {}                             # tool call id -> path
-    timer = threading.Timer(TIMEOUT, kill)
+    timer = threading.Timer(TIMEOUT if timeout is None else max(1, timeout), kill)
     timer.start()
     try:
         send({"type": "control_request", "request_id": "init",
@@ -252,7 +252,7 @@ class Worker:
             wait = 60.0                    # also notices "phone-question.py retry"
             try:
                 now = time.time()
-                todo = [q for q in store.load() if q["status"] == "working"]
+                todo = [q for q in store.load() if q["status"] == "working" and not q.get("handler")]
                 ready = [q for q in todo if self.not_before.get(q["id"], 0) <= now]
                 if ready:
                     self.deal_with(min(ready, key=lambda q: q["rounds"][-1]["received_at"]))

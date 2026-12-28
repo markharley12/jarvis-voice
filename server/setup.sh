@@ -6,6 +6,7 @@
 #   server/setup.sh whisper    # only build whisper.cpp + fetch the model
 #   server/setup.sh service    # only install and start the service + the /voice mount
 #   server/setup.sh inbox      # only install and start the inbox timer (not part of "everything")
+#   server/setup.sh builder    # only install and start the background builder (not part of "everything")
 #   server/setup.sh test       # a typed turn against the running service
 #
 # Downloads, both printed before they start:
@@ -76,6 +77,18 @@ step_inbox() {
   systemctl --user --no-pager list-timers jarvis-inbox.timer
 }
 
+step_builder() {
+  local units="$HOME/.config/systemd/user" conf="${JARVIS_BUILDER_CONFIG:-$HOME/.config/jarvis/builder.json}"
+  [ -f "$conf" ] || { echo "write $conf first: see Building small features in the README" >&2; exit 1; }
+  bwrap --unshare-all --ro-bind / / true || { echo "bwrap (bubblewrap) has to work first" >&2; exit 1; }
+  mkdir -p "$units"
+  sed -e "s|@BUILDER@|$HERE/builder.py|" "$HERE/jarvis-builder.service" > "$units/jarvis-builder.service"
+  systemctl --user daemon-reload
+  systemctl --user enable jarvis-builder.service
+  systemctl --user restart jarvis-builder.service
+  systemctl --user --no-pager status jarvis-builder.service | head -4
+}
+
 step_test() {
   echo "==> state:"
   curl -s "localhost:$PORT/voice/api/state"; echo
@@ -89,7 +102,8 @@ case "${1:-all}" in
   whisper) step_whisper ;;
   service) step_service ;;
   inbox)   step_inbox ;;
+  builder) step_builder ;;
   test)    step_test ;;
   all)     step_whisper; step_service; step_test ;;
-  *) echo "usage: $0 [all|whisper|service|inbox|test]" >&2; exit 64 ;;
+  *) echo "usage: $0 [all|whisper|service|inbox|builder|test]" >&2; exit 64 ;;
 esac

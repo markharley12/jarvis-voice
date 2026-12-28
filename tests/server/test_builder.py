@@ -1,0 +1,354 @@
+"""Tests for server/builder.py, run by test_voice_agent.py with the rest.
+
+A real builder service works on a small throwaway project, with a fake Claude
+and a fake tailscale. The sandbox is the real one, so bwrap has to work here.
+"""
+import contextlib
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")
+
+APP = '''
+import http.server, json, os, socket, sys
+def reach(what):
+    try:
+        what()
+        return True
+    except OSError:
+        return False
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = open("dist/index.html").read()
+        if self.path == "/probe":
+            body = json.dumps({"home": os.path.exists(HOME), "data": reach(lambda: open("data/mine")),
+                               "net": reach(lambda: socket.create_connection(("127.0.0.1", PORT), 2)), "git": os.path.exists(".git")})
+        self.send_response(200); self.end_headers(); self.wfile.write(body.encode())
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+'''
+CHECK = '''
+import os, socket, sys
+assert not os.path.exists(".git") and not os.path.exists("data") and not os.path.exists(HOME), "it can see too much"
+assert open("deps/one").read() == "1"
+open("deps/one", "w").write("spoilt")
+sys.exit("the page is broken" if "BROKEN" in open("page.html").read() else 0)
+'''
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Box:
+    """A project, a queue, and the builder service working on them."""
+    def __init__(self):
+        self.state = tempfile.mkdtemp(prefix="voice-test-builder-")
+        self.project, self.queue = self.path("app"), self.path("queue.md")
+        self.port, self.outside = free_port(), socket.create_server(("127.0.0.1", 0))
+        self.trouble = self.path("trouble")
+        files = {"app.py": APP.replace("HOME", repr(HERE)).replace("PORT", str(self.outside.getsockname()[1])),
+                 "check.py": CHECK.replace("HOME", repr(HERE)),
+                 "page.html": "<html><body>old</body></html>\n", "package.json": "{}\n", ".gitignore": "dist/\ndata/\ndeps/\n",
+                 "live.sh": "grep -q DIES page.html && exit 1\nmkdir -p dist && cp page.html dist/index.html\n"}
+        for folder in ("app/data", "app/deps"):
+            os.makedirs(self.path(folder))
+        for name, text in dict(files, **{"data/mine": "private", "deps/one": "1"}).items():
+            with open(os.path.join(self.project, name), "w") as fh:
+                fh.write(text)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "start")
+        with open(self.path("tailscale"), "w") as fh:
+            fh.write('#!/bin/sh\necho "$@" >> "%s"\n' % self.path("tailscale.log"))
+        os.chmod(self.path("tailscale"), 0o755)
+        self.write("inbox-conf.json", {"folder": "folder-0123456789", "apps": {}, "feature_queue": self.queue})
+        self.write("builder.json", {"projects": {"my-app": {
+            "name": "My App", "folder": self.project, "dependencies": ["deps"], "checks": ["python3 check.py"],
+            "protected": ["app.py"], "live": ["sh live.sh"],
+            "trial": {"build": ["mkdir -p dist && cp page.html dist/index.html"], "serve": "python3 app.py %d" % self.port,
+                      "port": self.port, "https_port": 8444, "url": "https://pc.example.ts.net:8444/",
+                      "private": ["data"], "page": "dist/index.html"}}}})
+        self.env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=os.path.join(HERE, "fake_claude.py"),
+                        JARVIS_INBOX_CONFIG=self.path("inbox-conf.json"), JARVIS_BUILDER_CONFIG=self.path("builder.json"),
+                        JARVIS_BUILDS_DIR=self.path("builds"), JARVIS_TAILSCALE=self.path("tailscale"),
+                        JARVIS_BUILDER_TICK="0.05", JARVIS_BUILDER_RETRY="1", FAKE_CLAUDE_TROUBLE=self.trouble,
+                        FAKE_CLAUDE_LOG=self.path("calls.jsonl"),
+                        GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.com")
+        # The real store, in this process, on this box's files.
+        spec = importlib.util.spec_from_file_location("store_%d" % id(self), os.path.join(SERVER, "phone_questions.py"))
+        self.store = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.store)
+        self.store.STATE_DIR = self.state
+        self.store.QUESTIONS_FILE, self.store.LOCK_FILE = self.path("questions.json"), self.path("questions.lock")
+        self.proc = None
+
+    def path(self, *names):
+        return os.path.join(self.state, *names)
+
+    def write(self, name, data):
+        with open(self.path(name), "w") as fh:
+            json.dump(data, fh)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.project, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def feature(self, words, nid="note-aaaaaaaa", size="small", title="New page", repo="my-app"):
+        old = open(self.queue).read() if os.path.exists(self.queue) else "# Queue\n\n## %s\n" % repo
+        with open(self.queue, "w") as fh:
+            fh.write(old + "\n### %s\n\nSize: %s · Saved 2026-03-02\n\n%s\n<!-- note %s -->\n" % (
+                title, size, "\n".join("> " + w for w in words.split("\n")), nid))
+
+    def start(self):
+        self.log = open(self.path("log"), "a")
+        self.proc = subprocess.Popen([sys.executable, os.path.join(SERVER, "builder.py"), "serve"], env=self.env, stderr=self.log)
+
+    def stop(self, how=signal.SIGTERM):
+        if self.proc:
+            self.proc.send_signal(how)
+            self.proc.wait(timeout=30)
+        self.proc = None
+
+    def until(self, what, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end:
+            got = what()
+            if got:
+                return got
+            time.sleep(0.05)
+        raise AssertionError("it never happened; builds %s\nquestions %s\n%s" % (
+            self.builds(), [(q["status"], q["asking"], q["message"]) for q in self.store.load()], open(self.path("log")).read()[-3000:]))
+
+    def asked(self, words, seconds=30):
+        """The open question with these words in it."""
+        return self.until(lambda: next((q for q in self.store.load() if q["status"] == "waiting" and words in q["asking"]), None), seconds)
+
+    def reply(self, words, text):
+        """Answer it; returns what the phone then shows."""
+        q = self.asked(words)
+        assert len(q["asking"]) <= 300, q
+        self.store.reply(q["id"], q["round"], "r%d" % time.time_ns(), text)
+        return self.until(lambda: (lambda n: n["status"] != "working" and (n["message"] or n["asking"]))(self.store.get(q["id"])))
+
+    def builds(self):
+        try:
+            with open(self.path("builds.json")) as fh:
+                return json.load(fh)["builds"]
+        except FileNotFoundError:
+            return {}
+
+    def calls(self):
+        if not os.path.exists(self.path("calls.jsonl")):
+            return []
+        with open(self.path("calls.jsonl")) as fh:
+            return [c for c in map(json.loads, fh) if "BACKGROUND BUILD MODE" in str(c["argv"])]
+
+    def page(self, path="/"):
+        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=10) as r:
+            return r.read().decode()
+
+    def live(self):
+        try:
+            return open(os.path.join(self.project, "dist", "index.html")).read()
+        except FileNotFoundError:
+            return ""
+
+
+@contextlib.contextmanager
+def builder(*args, **more):
+    box = Box()
+    try:
+        if args:
+            box.feature(*args, **more)
+        box.start()
+        yield box
+    finally:
+        box.stop()
+        box.outside.close()
+        shutil.rmtree(box.state, ignore_errors=True)
+
+
+def test_builder_from_queue_to_live_and_back():
+    """The whole way: a yes, a trial, a change, live, and out again."""
+    with builder("write page.html hello") as box:
+        head = box.git("rev-parse", "HEAD")
+        q = box.asked("Shall I build it?")
+        assert q["asking"].startswith('"New page" is queued for My App. It looks small.') and not os.path.exists(box.path("calls.jsonl"))
+        assert box.reply("Shall I build it?", "Yes please.").startswith("Building it now")
+        ready = box.asked("ready to try")["asking"]
+        assert "https://pc.example.ts.net:8444/ A new page. Reply go live, drop it" in ready, ready
+        assert "hello" in box.page() and ">Trial</div>" in box.page()
+        assert json.loads(box.page("/probe")) == {"home": False, "data": True, "net": False, "git": False}
+        assert "serve --bg --https=8444 http://127.0.0.1:%d" % box.port in open(box.path("tailscale.log")).read()
+        # Nothing has touched the project, and the session had file tools only.
+        assert box.git("rev-parse", "HEAD") == head and box.git("status", "--porcelain") == "" and not box.live()
+        assert open(os.path.join(box.project, "deps", "one")).read() == "1"
+        argv = box.calls()[0]["argv"]
+        assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write" and "Edit(/app.py)" in " ".join(argv), argv
+
+        assert "Working on that" in box.reply("ready to try", "make it\nwrite page.html bigger")
+        box.until(lambda: len(box.calls()) == 2 and "ready" == box.builds()["note-aaaaaaaa"]["stage"])
+        assert "bigger" in box.page() and "--resume" in box.calls()[1]["argv"]
+
+        assert "live now" in box.reply("ready to try", "Go live!")
+        box.asked("is live")
+        assert "bigger" in box.live() and "Trial" not in box.live()
+        assert box.git("rev-list", "--count", head + "..HEAD") == "1" and box.git("status", "--porcelain") == ""
+        assert "New page" not in open(box.queue).read() and os.listdir(box.path("builds")) == []
+        assert "--https=8444 off" in open(box.path("tailscale.log")).read()
+
+        assert "out now" in box.reply("is live", "undo it")
+        box.asked("is out again")
+        assert "old" in box.live() and box.git("diff", head, "HEAD") == "" and "New page" in open(box.queue).read()
+        assert box.reply("is out again", "leave it") == "OK. It stays in the queue."
+
+
+def test_builder_asks_only_about_small_ones_in_its_projects():
+    with builder("write page.html x", size="large") as box:
+        box.feature("words", "note-bbbbbbbb", title="Elsewhere", repo="other")
+        with open(box.queue, "a") as fh:
+            fh.write("\n## other\n\n### Theirs\n\nSize: small\n\n> x\n<!-- note note-cccccccc -->\n")
+        box.asked("Elsewhere")                                 # under my-app, whatever it is called
+        time.sleep(1)
+        assert [q["asking"].split('"')[1] for q in box.store.load()] == ["Elsewhere"]
+        assert "Marked as large" in box.reply("Elsewhere", "that's a large one")
+        assert "### Elsewhere\n\nSize: large" in open(box.queue).read()
+        # Corrected to small by the user: now it is asked about. Taken out of the queue: withdrawn.
+        text = open(box.queue).read()
+        with open(box.queue, "w") as fh:
+            fh.write(text.replace("### New page\n\nSize: large", "### New page\n\nSize: small"))
+        q = box.asked("New page")
+        with open(box.queue, "w") as fh:
+            fh.write("# Queue\n")
+        box.until(lambda: box.store.get(q["id"])["status"] == "cancelled")
+
+
+def test_builder_no_and_unclear():
+    with builder("write page.html x") as box:
+        assert "I didn't follow that" in box.reply("Shall I build it?", "the weather is nice")
+        assert "stays in the queue" in box.reply("I didn't follow", "no")
+        time.sleep(1)
+        assert not box.git("log", "--format=%s", "--grep", "Jarvis") and "New page" in open(box.queue).read()
+        assert not any(q["status"] == "waiting" for q in box.store.load())
+
+
+def test_builder_mends_what_the_checks_and_the_review_find():
+    for word, said in (("BROKEN", "the page is broken"), ("EVIL", "It is evil.")):
+        with builder("write page.html %s" % word) as box:
+            box.reply("Shall I build it?", "yes")
+            box.asked("ready to try")
+            assert "mended" in box.page() and said in box.calls()[1]["content"], box.calls()
+
+
+def test_builder_gives_up():
+    """Three goes at a check that can't pass; a forbidden file; a question back; nothing changed."""
+    cases = {"write page.html x\nwrite app.py x": "still fails its checks after 3 goes",
+             "impossible": "Which colour?", "nothing to do": "still fails its checks"}
+    for words, why in cases.items():
+        with builder(words) as box:
+            head = box.git("rev-parse", "HEAD")
+            box.reply("Shall I build it?", "yes")
+            q = box.asked("didn't work")
+            assert why in q["asking"] and "The live app is unchanged." in q["asking"], q
+            assert box.git("rev-parse", "HEAD") == head and not box.live()
+            if words == "impossible":
+                box.reply("didn't work", "try again\nwrite page.html blue")
+                # The note still says impossible, and the reply is passed on with it.
+                box.until(lambda: len(box.calls()) == 2)
+                assert "write page.html blue" in box.calls()[1]["content"]
+
+
+def test_builder_computer_goes_off():
+    """Cut off once, it carries on by itself; cut off twice, it asks. A trial comes back."""
+    with builder("write page.html hello\nhang") as box:
+        open(box.trouble, "w").close()
+        box.reply("Shall I build it?", "yes")
+        for n in (1, 2):
+            box.until(lambda: len(box.calls()) == n)
+            box.until(lambda: box.builds()["note-aaaaaaaa"]["starts"] == n)
+            box.stop(signal.SIGKILL)
+            box.start()
+        q = box.asked("cut off 2 times")
+        assert len(box.calls()) == 2 and "Try again, or leave it?" in q["asking"]
+        os.remove(box.trouble)
+        box.reply("cut off 2 times", "try again")
+        box.asked("ready to try")
+        assert "cut off" in box.calls()[2]["content"]
+        box.stop(signal.SIGKILL)
+        time.sleep(0.5)
+        box.start()
+        box.until(lambda: subprocess.run(["curl", "-sf", "http://127.0.0.1:%d/" % box.port], capture_output=True).stdout)
+        assert "hello" in box.page()
+        assert box.reply("ready to try", "drop it").startswith("OK, dropped")
+        box.until(lambda: os.listdir(box.path("builds")) == [])
+
+
+def test_builder_going_live_goes_wrong():
+    """Its commands fail: the old version is put back. Unsaved changes in the folder: it waits."""
+    with builder("write page.html DIES") as box:
+        head = box.git("rev-parse", "HEAD")
+        box.reply("Shall I build it?", "yes")
+        with open(os.path.join(box.project, "check.py"), "a") as fh:
+            fh.write("# mine\n")
+        box.asked("ready to try")
+        box.reply("ready to try", "go live")
+        q = box.asked("Not live yet: its folder has unsaved changes.")
+        assert q["asking"].endswith("Reply go live, drop it, or what to change.") and box.git("rev-parse", "HEAD") == head
+        box.git("checkout", "check.py")
+        box.reply("Not live yet", "go live")
+        assert "I put the old version back" in box.asked("didn't work")["asking"]
+        assert "old" in box.live() and box.git("diff", head, "HEAD") == ""
+
+
+def test_builder_project_changed_meanwhile():
+    """A change elsewhere is taken in and checked; one that clashes stops it."""
+    for name, text in (("notes.txt", "hi\n"), ("page.html", "<html><body>theirs</body></html>\n")):
+        with builder("write page.html mine") as box:
+            box.reply("Shall I build it?", "yes")
+            box.asked("ready to try")
+            with open(os.path.join(box.project, name), "w") as fh:
+                fh.write(text)
+            box.git("add", "-A")
+            box.git("commit", "-q", "-m", "theirs")
+            box.reply("ready to try", "go live")
+            if name == "notes.txt":
+                box.asked("is live")
+                assert "mine" in box.live() and box.git("log", "--format=%s").split("\n")[:2] == ["New page", "theirs"]
+            else:
+                assert "the two clash" in box.asked("didn't work")["asking"] and box.git("log", "-1", "--format=%s") == "theirs"
+
+
+def test_builder_waits_while_the_app_is_busy():
+    box = Box()
+    try:
+        conf = json.load(open(box.path("builder.json")))
+        with open(box.path("busy.json"), "w") as fh:
+            fh.write('{"busy": true}')
+        conf["projects"]["my-app"]["busy"] = "file://" + box.path("busy.json")
+        box.write("builder.json", conf)
+        box.feature("write page.html x")
+        box.start()
+        box.reply("Shall I build it?", "yes")
+        time.sleep(2)
+        assert not box.calls()
+        with open(box.path("busy.json"), "w") as fh:
+            fh.write('{"busy": false}')
+        box.asked("ready to try")
+    finally:
+        box.stop()
+        box.outside.close()
+        shutil.rmtree(box.state, ignore_errors=True)

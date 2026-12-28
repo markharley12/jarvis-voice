@@ -1,0 +1,16 @@
+# A template: `server/setup.sh builder` fills in the @...@ value and installs it
+# in ~/.config/systemd/user/.
+[Unit]
+Description=Jarvis builder: small features from the queue, built in the background after a yes on the phone
+
+[Service]
+ExecStart=/usr/bin/python3 @BUILDER@ serve
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+# Builds give way to whatever else the computer is doing.
+Nice=10
+MemoryMax=8G
+
+[Install]
+WantedBy=default.target

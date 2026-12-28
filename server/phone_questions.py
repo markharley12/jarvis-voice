@@ -159,7 +159,8 @@ def _text(what, value, most):
     return value
 
 
-def add(question, context, ask_at="now", session=None):
+def add(question, context, ask_at="now", session=None, handler=None):
+    """[handler] names the program that takes the answer instead of a Claude session."""
     question = _text("question", " ".join((question or "").split()), MAX_QUESTION)
     context = _text("context", context, MAX_CONTEXT)
     if session and not SESSION_ID.fullmatch(session):
@@ -167,7 +168,8 @@ def add(question, context, ask_at="now", session=None):
     q = {"id": "q-" + uuid.uuid4().hex[:8], "status": "waiting", "round": 1,
          "asking": question, "ask_at": parse_when(ask_at),
          "question": question, "context": context, "asked_by": session or None,
-         "created_at": iso(), "updated_at": iso(), "answer_session": None, "message": None, "rounds": []}
+         "created_at": iso(), "updated_at": iso(), "answer_session": None, "message": None, "rounds": [],
+         **({"handler": handler} if handler else {})}
     with _locked():
         data = _read()
         _prune(data, time.time())
