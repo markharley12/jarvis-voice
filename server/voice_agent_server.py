@@ -2228,14 +2228,16 @@ class Handler(BaseHTTPRequestHandler):
                 run_turn(text, emit)
             except Exception as exc:   # report it to the phone rather than hang
                 emit({"type": "error", "message": "%s: %s" % (type(exc).__name__, exc)})
-            finally:
-                try:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except OSError:
-                    pass
         finally:
+            # Before the end of the reply is sent, not after: a client that sent its next
+            # message the moment the reply ended was told "still working on the last one"
+            # (28 Dec 2026, a test on a busy computer).
             _turn_lock.release()
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
 
 
 PAGE = r"""<!DOCTYPE html>
