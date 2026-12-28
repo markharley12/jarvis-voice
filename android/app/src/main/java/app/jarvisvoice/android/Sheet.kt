@@ -215,11 +215,12 @@ class Sheet(private val a: Activity, title: String, subtitle: String? = null, ba
     /**
      * A tappable card: an icon in a tinted circle, a title, an optional line
      * under it, and on the right a value or a chevron. [selected] outlines it.
-     * Tapping closes the sheet first unless [keepOpen].
+     * Tapping closes the sheet first unless [keepOpen]. [steps] draws a bar in
+     * that many parts, filled up to [step].
      */
     fun row(title: String, subtitle: String? = null, icon: String? = null, accent: Int = Palette.CYAN,
             value: String? = null, selected: Boolean = false, chevron: Boolean = true, keepOpen: Boolean = false,
-            onClick: (() -> Unit)? = null): LinearLayout {
+            step: Int = 0, steps: Int = 0, onClick: (() -> Unit)? = null): LinearLayout {
         val card = LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -248,9 +249,16 @@ class Sheet(private val a: Activity, title: String, subtitle: String? = null, ba
             maxLines = 3; ellipsize = TextUtils.TruncateAt.END
         })
         if (!subtitle.isNullOrBlank()) words.addView(TextView(a).apply {
-            text = subtitle; textSize = 12.5f; setTextColor(Palette.MUTED); maxLines = 4; ellipsize = TextUtils.TruncateAt.END
+            text = subtitle; textSize = 12.5f; setTextColor(Palette.MUTED); maxLines = 5; ellipsize = TextUtils.TruncateAt.END
             setPadding(0, px(2), 0, 0)
         })
+        if (steps > 0) {
+            val bar = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
+            for (i in 1..steps) bar.addView(View(a).apply {
+                background = ui.rounded(if (i < step) accent else if (i == step) Palette.alpha(accent, 130) else Palette.LINE, 2f)
+            }, LinearLayout.LayoutParams(0, px(4), 1f).apply { if (i < steps) marginEnd = px(4) })
+            words.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = px(8); marginEnd = px(8) })
+        }
         card.addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         when {
             value != null -> card.addView(TextView(a).apply {

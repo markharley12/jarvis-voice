@@ -17,7 +17,33 @@ MOST = 30
 STAGES = {"new": "Waiting for your yes", "asked": "Waiting for your yes", "queued": "Next to be built",
           "building": "Being built", "ready": "Ready to try", "going-live": "Going live", "live": "Live. You can still undo it",
           "undoing": "Being taken out", "stuck": "Needs your answer", "left": "In the queue, not being built"}
+DOING = {"writing": "writing the code", "changing": "making your change", "fixing": "fixing a problem, go %d of " +
+         str(builder.MAX_FIXES), "checking": "running the project's checks", "reviewing": "a second Claude is reading it through",
+         "trial": "getting the trial copy ready"}
 KEPT = {"idea": "Idea, kept in Drive", "task": "Task, kept in Drive", "reminder": "Reminder, kept in Drive"}
+
+
+def minutes(seconds, up):
+    """Whole minutes, never 0."""
+    return max(1, int(seconds // 60) + (1 if up and seconds % 60 else 0))
+
+
+def progress(b):
+    """(which step, of how many, the words) for a feature being built."""
+    at = b["progress"]
+    n = builder.STEPS.index(at["step"]) + 1 if at["step"] in builder.STEPS else 1
+    doing = DOING[at["step"]] % at["go"] if at["step"] == "fixing" else DOING[at["step"]]
+    gone = time.time() - b["began"]
+    words = "Step %d of %d: %s. " % (n, len(builder.STEPS), doing)
+    words += "Just started" if gone < 60 else "%d min so far" % (gone // 60)
+    least, most, based_on = builder.time_left(b)
+    if least is None:
+        return n, len(builder.STEPS), words + ". This step is taking longer than it usually does."
+    low, high = minutes(least, up=False), minutes(most, up=True)
+    words += ", roughly %s min left if nothing needs fixing" % (high if low == high else "%d to %d" % (low, high))
+    if based_on < 3:
+        words += " (a guess: %s to go on)" % ("no past build" if not based_on else "%d past build%s" % (based_on, "s"[:based_on > 1]))
+    return n, len(builder.STEPS), words + "."
 
 
 def features():
@@ -33,7 +59,9 @@ def features():
                 "state": b["stage"] if b else "large" if e["size"] == "large" else "kept", "link": None}
         if b and not (b["stage"] == "left" and e and e["size"] == "large"):
             item["label"] = STAGES.get(b["stage"], b["stage"])
-            if b["stage"] == "building":
+            if b["stage"] == "building" and b.get("progress"):
+                item["step"], item["steps"], item["label"] = progress(b)
+            elif b["stage"] == "building":
                 item["label"] += " since " + time.strftime("%H:%M", time.localtime(questions.epoch(b["updated_at"])))
             elif b["stage"] == "queued" and b.get("not_before", 0) > time.time():
                 item["label"] = "Waiting to start: the app or Claude is busy"

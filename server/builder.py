@@ -19,6 +19,7 @@ nothing starts without a yes. Then:
 It never pushes. One feature at a time. What is where:
 
     BUILDS_FILE               every feature asked about and how far it got
+    TIMES_FILE                how long each step took, for the time left on the Waiting screen
     BUILDS_DIR/<id>/git       the copy's history, out of the session's reach
                    /work      what the session edits
                    /check     where the checks run, made afresh each time
@@ -68,6 +69,7 @@ HOME = os.path.expanduser("~")
 BUILDS_DIR = os.environ.get("JARVIS_BUILDS_DIR") or os.path.join(HOME, ".local", "share", "jarvis", "builds")
 BUILDS_FILE = os.path.join(inbox.STATE_DIR, "builds.json")
 LOCK_FILE = os.path.join(inbox.STATE_DIR, "builds.lock")
+TIMES_FILE = os.path.join(inbox.STATE_DIR, "build-times.jsonl")
 TAILSCALE = os.environ.get("JARVIS_TAILSCALE") or "tailscale"
 
 MAX_FIXES = 3                  # goes at fixing what the checks or the review found
@@ -78,6 +80,9 @@ UNDO_DAYS = 7
 TICK = float(os.environ.get("JARVIS_BUILDER_TICK") or 5)
 RETRY = float(os.environ.get("JARVIS_BUILDER_RETRY") or 900)
 DEFAULT_PROTECTED = [".git*", ".git*/**", ".claude/**", ".mcp.json", "**/.claude/**", "package.json", "package-lock.json"]
+STEPS = ("writing", "checking", "reviewing", "trial")      # what a build goes through if nothing is wrong
+GUESS = {"writing": (180, 1200), "changing": (60, 600), "fixing": (60, 600), "checking": (30, 300),
+         "reviewing": (15, 120), "trial": (15, 180)}       # seconds, until there are times to go on
 ACTIVE = ("building", "ready", "going-live")
 WAIT_WORDS = answers.SIGNED_OUT + ("usage limit", "limit reached", "hit your limit", "overloaded")
 
@@ -192,6 +197,53 @@ def update(bid, **fields):
 def everything():
     with state() as builds:
         return [dict(b, id=i) for i, b in builds.items()]
+
+
+@contextlib.contextmanager
+def step(b, name, go):
+    """Note what a build is doing, for the Waiting screen, and how long it took if it got to the end."""
+    since = time.time()
+    update(b["id"], progress={"step": name, "go": go, "since": since})
+    yield
+    with open(TIMES_FILE, "a") as fh:
+        fh.write(json.dumps({"build": b["id"], "project": b["project"], "step": name, "go": go, "at": questions.iso(),
+                             "secs": round(time.time() - since, 1)}) + "\n")
+
+
+def usual(project):
+    """How long each step has taken in this project: {step: [seconds, newest last]}."""
+    times = {}
+    with contextlib.suppress(FileNotFoundError), open(TIMES_FILE) as fh:
+        for line in fh:
+            with contextlib.suppress(ValueError, KeyError, TypeError):      # a line cut short by a power cut
+                t = json.loads(line)
+                if t["project"] == project:
+                    times.setdefault(t["step"], []).append(float(t["secs"]))
+    return times
+
+
+def time_left(b):
+    """(least, most, how many times it's based on) in seconds, if nothing needs
+    fixing from here. least and most are None once this step has overrun."""
+    now, at, times = time.time(), b["progress"], usual(b["project"])
+    place_in = STEPS.index(at["step"]) if at["step"] in STEPS else 0
+    least = most = 0
+    seen = []
+    for name in (at["step"], *STEPS[place_in + 1:]):
+        past = times.get(name, [])[-10:]
+        seen.append(len(past))
+        low, high = GUESS[name]
+        if past:
+            # The fewer the times, the wider the range.
+            spread = 1 + 1 / len(past)
+            low, high = min(past) / spread, max(past) * spread
+        if name == at["step"]:
+            gone = now - at["since"]
+            if gone > high:
+                return None, None, min(seen)
+            low, high = max(0, low - gone), high - gone
+        least, most = least + low, most + high
+    return least, min(most, max(0, b.get("began", now) + TIME_LIMIT - now)), min(seen)
 
 
 def place(b, *parts):
@@ -407,7 +459,7 @@ def build(b):
     fresh = not b.get("base") or not os.path.isdir(place(b, "work"))
     if fresh:
         b = make_copy(b, p)
-    b = update(b["id"], stage="building", starts=b.get("starts", 0) + 1)
+    b = update(b["id"], stage="building", starts=b.get("starts", 0) + 1, began=time.time(), progress=None)
     log("building %s, start %d" % (b["title"], b["starts"]))
     if b.get("session") and b.get("change"):
         message = "The user tried it and says:\n%s\nMake that change." % b["change"]
@@ -416,20 +468,28 @@ def build(b):
         if not fresh:
             message += "\n\nAn earlier attempt was cut off or didn't work%s. Look at what is already done, then finish it." % (
                 " (%s)" % b["problem"] if b.get("problem") else "")
-    for go in range(MAX_FIXES + 1):
-        claude_turn(b, p, message, deadline)
+    # Built, checked and reviewed before, and only the trial went wrong: that's all there is to do again.
+    done = not fresh and b.get("passed") and b["passed"] == build_git(b, "rev-parse", "jarvis-build").strip()
+    summary = b.get("summary")
+    for go in range(0 if done else MAX_FIXES + 1):
+        with step(b, "fixing" if go else "changing" if b.get("change") else "writing", go):
+            claude_turn(b, p, message, deadline)
         b = update(b["id"])
-        wrong = save_work(b, p) or verify(b, p, deadline)
+        with step(b, "checking", go):
+            wrong = save_work(b, p) or verify(b, p, deadline)
         if not wrong:
-            wrong, summary = review(b)
+            with step(b, "reviewing", go):
+                wrong, summary = review(b)
         if not wrong:
             break
         log("%s, go %d: %s" % (b["title"], go + 1, short(wrong, 300)))
         message = "%s\n\nFix that, then finish as before." % wrong
     else:
-        raise Stuck("it still fails its checks after %d goes at fixing it" % MAX_FIXES)
-    b = update(b["id"], summary=summary, starts=0, change=None, problem=None)
-    TRIAL.start(b, p)
+        if not done:
+            raise Stuck("it still fails its checks after %d goes at fixing it" % MAX_FIXES)
+    b = update(b["id"], summary=summary, passed=build_git(b, "rev-parse", "jarvis-build").strip(), starts=0, change=None, problem=None)
+    with step(b, "trial", 0):
+        TRIAL.start(b, p)
     ask_ready(b)
 
 
@@ -535,11 +595,18 @@ class Trial:
         if not answers_at("http://127.0.0.1:%d/" % t["port"], 60):
             self.stop()
             raise Stuck("the trial copy didn't start")
-        code, out = run([TAILSCALE, "serve", "--bg", "--https=%d" % t["https_port"], "http://127.0.0.1:%d" % t["port"]], 30)
-        if code:
-            self.stop()
-            raise Stuck("the trial copy couldn't be reached from the phone (%s)" % short(out, 100))
-        self.https_port = t["https_port"]
+        target = "http://127.0.0.1:%d" % t["port"]
+        if not on_tailnet(t["https_port"], target):
+            code, out = run([TAILSCALE, "serve", "--bg", "--https=%d" % t["https_port"], target], 30)
+            if code:
+                self.stop()
+                log("tailscale: %s" % short(out, 300))
+                if "must be root" in out:
+                    # It asks for root for any change while a folder or file is served as well.
+                    raise Stuck("its address has to be allowed once, on the computer: sudo tailscale serve --bg --https=%d %s"
+                                % (t["https_port"], target))
+                raise Stuck("the trial copy couldn't be reached from the phone (%s)" % short(out, 100))
+            self.https_port = t["https_port"]      # ours to close again
         log("trial of %s at %s" % (b["title"], t["url"]))
 
     def stop(self):
@@ -560,6 +627,17 @@ class Trial:
 
 
 TRIAL = Trial()
+
+
+def on_tailnet(port, target):
+    """Whether the user has already pointed this address at the trial for good."""
+    code, out = run([TAILSCALE, "serve", "status", "--json"], 30)
+    try:
+        web = json.loads(out).get("Web") or {} if not code else {}
+    except ValueError:
+        return False
+    return any(host.endswith(":%d" % port) and (site.get("Handlers") or {}).get("/", {}).get("Proxy") == target
+               for host, site in web.items())
 
 
 def answers_at(url, seconds):
@@ -707,14 +785,15 @@ def heard(q, b):
     if choice in ("yes", "again"):
         ahead = [o["title"] for o in everything() if o["id"] != b["id"] and o["stage"] in ACTIVE + ("queued",)]
         plain = re.fullmatch(CLEAR["yes"] + "|" + CLEAR["again"], text.lower().strip(" .!"))
-        update(b["id"], stage="queued", said=b.get("said") if plain else said, starts=0, not_before=0, change=None)
+        update(b["id"], stage="queued", said=b.get("said") if plain else said, starts=0, not_before=0, change=None,
+               passed=b.get("passed") if plain else None)
         return "I'll build it after \"%s\"." % short(ahead[0], 80) if ahead else "Building it now. I'll tell you when it's ready to try."
     if choice == "large":
         inbox.set_size(queue_path(), b["id"], "large")
         update(b["id"], stage="left")
         return "Marked as large. It stays in the queue for a Claude project."
     if choice == "change":
-        update(b["id"], stage="queued", change=text, said=said, starts=0, not_before=0)
+        update(b["id"], stage="queued", change=text, said=said, starts=0, not_before=0, passed=None)
         return "Working on that. I'll tell you when it's ready to try again."
     if choice == "go_live":
         update(b["id"], stage="going-live", not_before=0)

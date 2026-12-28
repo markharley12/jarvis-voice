@@ -10,6 +10,7 @@ assembleDebug, without -Pphone).
 
   1. the button counts the questions that need an answer
   2. it lists questions, features with how far each has got, and notes
+     and what a running build is doing, which keeps itself up to date
   3. a question can be answered there, and the count goes down
   4. with the PC off: the last list, when it's from, and an answer is kept
   5. the PC comes back: the answer is sent
@@ -42,7 +43,21 @@ Size: large · Saved 2026-03-02
 
 > Everything, without a connection.
 <!-- note note-bbbbbbbb -->
+
+### Bigger text
+
+Size: small · Saved 2026-03-02
+
+> A larger font.
+<!-- note note-cccccccc -->
 """
+
+
+def building(step, began, since):
+    """A build that is on [step], as builder.py records it. The two times are seconds ago."""
+    return {"title": "Bigger text", "project": "my-app", "stage": "building", "text": "", "starts": 1,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "began": time.time() - began,
+            "progress": {"step": step, "go": 0, "since": time.time() - since}}
 
 
 def fill(pc, trial):
@@ -57,7 +72,10 @@ def fill(pc, trial):
                             "feature_queue": os.path.join(pc.state, "queue.md")},
         "builder-conf.json": {"projects": {"my-app": {"name": "My App", "folder": pc.notes, "trial": {"url": trial}}}},
         "builds.json": {"version": 1, "builds": {"note-aaaaaaaa": {
-            "title": "Dark mode", "project": "my-app", "stage": "ready", "updated_at": at, "text": ""}}},
+            "title": "Dark mode", "project": "my-app", "stage": "ready", "updated_at": at, "text": ""},
+            "note-cccccccc": building("checking", 330, 40)}},
+        "build-times.jsonl": "".join(json.dumps({"project": "my-app", "step": s, "secs": n}) + "\n" for s, n in (
+            ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))),
         "inbox.json": {"version": 1, "notes": {"n1": note("How tides work", "course", "sent", "writing the lessons"),
                                                "n2": note("Shed shelves", "idea", "kept")}},
     }
@@ -106,6 +124,17 @@ def main():
             "Is the shed roof fixed?", "What did the timber cost?", "Dark mode", "My App · Ready to try", "Works offline",
             "Large, for a Claude project", "How tides work", "writing the lessons")), seen)
 
+        check("a running build shows its step and the time left", "Step 2 of 4: running the project's checks" in seen
+              and "min left if nothing needs fixing (a guess: 1 past build to go on)" in seen, seen)
+        path = os.path.join(pc.state, "builds.json")
+        with open(path) as fh:
+            data = json.load(fh)
+        data["builds"]["note-cccccccc"] = building("reviewing", 420, 5)
+        with open(path, "w") as fh:
+            json.dump(data, fh)
+        check("it moves on by itself while the list is open", ui.wait_text("Step 3 of 4", 15), ui.screen_text())
+        ui.shot("w2-moved-on")
+
         ui.tap_text("Is the shed roof fixed?")
         ui.tap(ui.find(ui.dump(), **{"content-desc": "Answer", "package": PKG}))
         sh("input text 'yes'")
@@ -120,6 +149,7 @@ def main():
         check("the count goes down", qs.wait(lambda: button() == "Waiting 1", 10) is not None, str(button()))
 
         pc.off()
+        time.sleep(1)
         ui.tap_text("Waiting 1")
         ok = ui.wait_text("can't be reached", 20)
         seen = ui.screen_text()

@@ -243,7 +243,10 @@ second time.
 The **Waiting** button on the app's main screen shows how many phone questions
 need an answer. Tapping it lists the questions (tap one to answer), each queued
 feature and how far it has got, and the notes. A feature that's ready to try
-opens its trial with a tap. **Check inbox** reads the inbox straight away
+opens its trial with a tap. One being built shows which of its four steps it's
+on, how long it has been going and roughly how long is left, worked out from
+how long past builds in that project took. The list keeps itself up to date
+while it's open. **Check inbox** reads the inbox straight away
 instead of waiting for the hourly check.
 
 With the computer off, the questions still come from the phone's own copy and

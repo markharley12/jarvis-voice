@@ -17,6 +17,9 @@ class WaitingTest {
         assertNull(w.features[1].link)
         assertEquals("With it", w.notes.single().label)
         assertNull(w.trouble)
+        assertEquals("a server that says nothing about steps", 0, w.features[0].steps)
+        val b = Waiting.parse("""{"notes": [], "features": [{"title": "Dark", "state": "building", "step": 2, "steps": 4}]}""")
+        assertEquals(2 to 4, b.features.single().let { it.step to it.steps })
     }
 
     @Test fun `nothing yet is empty, and rubbish is an error`() {

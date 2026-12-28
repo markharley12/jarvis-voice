@@ -74,7 +74,14 @@ class Box:
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "start")
         with open(self.path("tailscale"), "w") as fh:
-            fh.write('#!/bin/sh\necho "$@" >> "%s"\n' % self.path("tailscale.log"))
+            fh.write("""#!/bin/sh
+cd "%s"
+echo "$@" >> tailscale.log
+[ "$2" = status ] && cat served.json && exit
+[ -e needs-root ] && echo "sending serve config: 401 Unauthorized: must be root to serve a path" && exit 1
+exit 0
+""" % self.state)
+        self.write("served.json", {})
         os.chmod(self.path("tailscale"), 0o755)
         self.write("inbox-conf.json", {"folder": "folder-0123456789", "apps": {}, "feature_queue": self.queue})
         self.write("builder.json", {"projects": {"my-app": {
@@ -269,6 +276,57 @@ def test_waiting_view():
             fh.write("{oops")
         got = view(box)
         assert "isn't valid JSON" in got["trouble"] and got["features"] and got["notes"] == []
+
+
+def test_builder_progress_and_time_left():
+    """Each step is noted while it runs and timed when it ends, and the Waiting screen turns that into words."""
+    ask = """
+import json, sys, time, builder, waiting
+now = time.time()
+b = {"id": "b", "project": "my-app", "began": now - 330, "progress": {"step": sys.argv[1], "go": 2, "since": now - float(sys.argv[2])}}
+print(json.dumps(waiting.progress(b)))"""
+
+    def words(box, *args):
+        done = subprocess.run([sys.executable, "-c", ask, *args], cwd=SERVER, env=box.env, capture_output=True, text=True, check=True)
+        return json.loads(done.stdout)
+
+    with builder("write page.html hello") as box:
+        box.reply("Shall I build it?", "yes")
+        box.asked("ready to try")
+        times = [json.loads(line) for line in open(box.path("build-times.jsonl"))]
+        assert [t["step"] for t in times] == ["writing", "checking", "reviewing", "trial"], times
+        assert all(t["project"] == "my-app" and t["secs"] >= 0 for t in times)
+
+        def past(**steps):
+            with open(box.path("build-times.jsonl"), "w") as fh:
+                for name, secs in steps.items():
+                    fh.writelines(json.dumps({"project": "my-app", "step": name, "secs": s}) + "\n" for s in secs)
+                fh.write(json.dumps({"project": "another", "step": "trial", "secs": 3000}) + "\n{cut sho")
+        past()
+        step, steps, text = words(box, "checking", "30")
+        assert (step, steps) == (2, 4) and "running the project's checks. 5 min so far" in text and "no past build" in text, text
+        past(writing=[300] * 4, checking=[120] * 4, reviewing=[60] * 4, trial=[60] * 4)
+        assert "roughly 2 to 5 min left if nothing needs fixing." in words(box, "checking", "30")[2], words(box, "checking", "30")
+        assert "taking longer than it usually does" in words(box, "checking", "400")[2]
+        step, _, text = words(box, "fixing", "30")
+        assert step == 1 and "fixing a problem, go 2 of 3" in text, text
+
+
+def test_builder_trial_address_needs_root():
+    """Tailscale may refuse the address. Once the user has set it up, "try again" goes straight to the trial."""
+    with builder("write page.html hello") as box:
+        open(box.path("needs-root"), "w").close()
+        box.reply("Shall I build it?", "yes")
+        q = box.asked("didn't work")
+        assert "sudo tailscale serve --bg --https=8444 http://127.0.0.1:%d" % box.port in q["asking"], q["asking"]
+        turns = len(box.calls())
+        box.write("served.json", {"Web": {"pc.example.ts.net:8444": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:%d" % box.port}}}}})
+        box.reply("didn't work", "try again")
+        box.asked("ready to try")
+        assert len(box.calls()) == turns and "hello" in box.page(), box.calls()
+        box.reply("ready to try", "go live")
+        box.asked("is live")
+        assert "off" not in open(box.path("tailscale.log")).read(), "the user's own setting is left alone"
 
 
 def test_builder_no_and_unclear():

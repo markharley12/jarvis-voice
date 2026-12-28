@@ -142,7 +142,11 @@ class MainActivity : Activity() {
     private lateinit var stopButton: Button
     private lateinit var hero: LinearLayout
     private lateinit var waitingButton: Button
-    private var waitingRun = 0
+    /** The Waiting screen's latest refresh; whether it's still going, failed, and what it said. */
+    @Volatile private var waitingRun = 0
+    private var waitingBusy = false
+    @Volatile private var waitingStale = false
+    private var waitingNote = ""
     private lateinit var status: TextView
     private lateinit var chatTitle: TextView
     private lateinit var chatInfo: TextView
@@ -583,14 +587,45 @@ class MainActivity : Activity() {
         sheet.buttons("Check inbox" to { refreshWaiting(sheet, "Checking the inbox…") { it.checkInbox() } }, keepOpen = true)
         sheet.show()
         refreshWaiting(sheet, null) { "" }
+        watchWaiting(sheet)
+    }
+
+    /** While the list is open, keep it up to date: a build moves on every few minutes (v0.13). */
+    private fun watchWaiting(sheet: Sheet) {
+        val c = if (prefs.url.startsWith("http")) Client(prefs.url) else return
+        Thread({
+            while (true) {
+                Thread.sleep(5_000)
+                if (!sheet.dialog.isShowing || isDestroyed) return@Thread
+                if (!Bus.screenShowing) continue              // the phone is locked, or another app is in front
+                val run = waitingRun
+                try {
+                    val got = c.waiting()
+                    if (got == prefs.waiting && !waitingStale) continue
+                    Waiting.parse(got)
+                    PhoneQuestions.exchange(applicationContext)     // what moved on may have a question
+                    // Not while an inbox check is running: it says what it found, and brings its own list.
+                    runOnUiThread {
+                        if (sheet.dialog.isShowing && run == waitingRun && !waitingBusy) {
+                            prefs.waiting = got
+                            if (waitingStale) waitingNote = ""
+                            waitingStale = false
+                            fillWaiting(sheet, waitingNote)
+                        }
+                    }
+                } catch (_: Exception) { }                    // the PC went off: the list stays as it was
+            }
+        }, "jarvis-waiting-watch").start()
     }
 
     private fun refreshWaiting(sheet: Sheet, busy: String?, first: (Client) -> String) {
         val c = client() ?: return fillWaiting(sheet, "Set the server URL first (Settings)")
         if (busy != null) fillWaiting(sheet, busy)
         val run = ++waitingRun
+        waitingBusy = true
         // Its own thread: an inbox check can take a minute, and Chats and the rest share [bg].
         Thread({
+            var stale = false
             val note = try {
                 val said = first(c)
                 val got = c.waiting()
@@ -599,12 +634,18 @@ class MainActivity : Activity() {
                 PhoneQuestions.exchange(applicationContext)
                 said
             } catch (e: HttpError) { explain(e) } catch (e: org.json.JSONException) { explain(e) } catch (_: Exception) {
+                stale = true
                 "The PC can't be reached, so this may be out of date" +
                     (if (prefs.waitingAt > 0) " (from ${clock(prefs.waitingAt)})" else "") +
                     ". You can still answer: it's sent when the PC is back."
             }
             // Only the latest has the say: opening the list mustn't wipe out "Checking the inbox…".
-            runOnUiThread { if (sheet.dialog.isShowing && run == waitingRun) fillWaiting(sheet, note) }
+            runOnUiThread {
+                if (run == waitingRun) {
+                    waitingBusy = false; waitingStale = stale; waitingNote = note
+                    if (sheet.dialog.isShowing) fillWaiting(sheet, note)
+                }
+            }
         }, "jarvis-waiting").start()
     }
 
@@ -632,7 +673,7 @@ class MainActivity : Activity() {
             val (icon, colour) = look(f.state)
             val open = f.link?.let { link -> { openLink(link) } }
             sheet.row(f.title, f.project + " · " + f.label + (if (open != null) ". Tap to open it" else ""), icon = icon,
-                accent = colour, onClick = open)
+                accent = colour, step = f.step, steps = f.steps, onClick = open)
         }
         sheet.section("Notes saved from chats")
         if (w.notes.isEmpty()) sheet.text("None.")
