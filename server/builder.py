@@ -163,7 +163,7 @@ CLEAR = {"yes": "yes|yeah|yep|yes please|go ahead|build it|do it|ok|okay|sure", 
          "large": "(?:that'?s |it'?s )?(?:a )?large(?: one)?", "go_live": "go live|yes go live|put it live|make it live|(?:yes )?merge(?: it)?(?: please)?",
          "go": "go|go ahead|yes|yes please|yes go|go for it|build it|do it|ok|okay|looks good|that'?s fine|perfect",
          "wait": "wait|keep waiting|give it (?:more )?time", "fix": "fix it|send it back|yes|yes please", "small": "(?:it'?s )?(?:a )?small(?: one)?",
-         "drop": "drop it|drop|bin it", "undo": "undo|undo it", "fine": "fine|it'?s fine|all good|keep it",
+         "drop": "drop it|drop|bin it", "undo": "undo|undo it", "fine": "fine|it'?s fine|all good|keep it|ok|okay",
          "again": "again|try again|yes|yes please", "leave": "leave it|leave|no"}
 UNCLEAR = {"asked": "Shall I build it? Yes, no, or say it's a large one.",
            "ready": "Reply go live, drop it, or what to change.",
@@ -183,6 +183,10 @@ class Broken(Stuck):
     def __init__(self, message, problem):
         super().__init__(message)
         self.problem = problem
+
+
+class Clash(Stuck):
+    """A later change builds on this one, so it can't be taken out by itself any more."""
 
 
 class Later(Exception):
@@ -380,6 +384,12 @@ def make_copy(b, p):
         p["folder"], place(b, "git"))
     git(place(b, "git"), "remote", "remove", "origin")
     git(place(b, "git"), "config", "core.bare", "false")
+    # Commit as the project does. The copy doesn't have the project's own git settings, so commits
+    # got this computer's address, a personal one, and can end up on public GitHub (28 Dec 2026).
+    for key in ("user.name", "user.email"):
+        value = git(p["folder"], "config", key, ok=False).stdout.strip()
+        if value:
+            git(place(b, "git"), "config", key, value)
     base = git(place(b, "git"), "rev-parse", "HEAD")
     build_git(b, "checkout", "-q", "-f", "-b", "jarvis-build")
     return update(b["id"], base=base, session=None)
@@ -726,7 +736,32 @@ def revert(p, commit):
     r = git(p["folder"], "revert", "--no-edit", commit, ok=False)
     if r.returncode:
         git(p["folder"], "revert", "--abort", ok=False)
-        raise Stuck("a later change clashes with taking it out, so it needs doing by hand")
+        raise Clash(BUILT_ON)
+
+
+BUILT_ON = "a later change builds on it"
+
+
+def can_undo(b, p):
+    """Whether "undo it" would work now, tried without touching any file."""
+    commit = (b.get("merged_as") or b.get("merge")) if b.get("cloud") else b.get("live_commit")
+    # Reversing a commit is merging its parent in, as if they had split at the commit. 1 is a
+    # clash; anything else that isn't 0 is a git too old to say, so the offer stands.
+    return git(p["folder"], "merge-tree", "--write-tree", "--merge-base=%s" % commit, "HEAD", "%s^1" % commit, ok=False).returncode != 1
+
+
+def check_undo(b):
+    """Withdraw the offer to undo something once a later change has made that impossible (28 Dec 2026)."""
+    p = project_of(b["project"])
+    head = git(p["folder"], "rev-parse", "HEAD")
+    if b.get("no_undo") or b.get("undo_checked") == head:
+        return
+    if can_undo(b, p):
+        update(b["id"], undo_checked=head)
+    else:
+        log("%s can't be undone any more" % b["title"])
+        withdraw(b)
+        update(b["id"], no_undo=True)
 
 
 def contains(p, commit, since=None):
@@ -779,7 +814,7 @@ def go_live(b):
         log("%s is still in the queue: %s" % (b["title"], exc))
         entry = None
     ask(b, "live", '"%s" is live. If anything is wrong, reply undo it and I\'ll put the old version back.'
-        % short(b["title"], 80), entry=entry, live_at=time.time())
+        % short(b["title"], 80), entry=entry, live_at=time.time(), no_undo=False, undo_checked=None)
 
 
 def undo(b):
@@ -1130,7 +1165,8 @@ def merge_live(b):
         log("%s is still in the queue: %s" % (b["title"], exc))
         entry = None
     where = "is live, and merged on GitHub" if b["pushed"] else "is live here, but GitHub didn't take the merge, so merge it there too: %s" % b["pr_url"]
-    ask(b, "live", '"%s" %s. If anything is wrong, reply undo it.' % (short(b["title"], 80), where), entry=entry, live_at=time.time())
+    ask(b, "live", '"%s" %s. If anything is wrong, reply undo it.' % (short(b["title"], 80), where), entry=entry, live_at=time.time(),
+        no_undo=False, undo_checked=None)
 
 
 def push(b, p, c, commit, *how):
@@ -1157,11 +1193,11 @@ def undo_merge(b):
         build_git(b, "checkout", "-q", "-f", "-B", "jarvis-undo", start)
         parents = build_git(b, "rev-list", "--parents", "-n", "1", merge).split()[1:]
         if build_git(b, *who, "revert", "--no-edit", *(("-m", "1") if len(parents) > 1 else ()), merge, ok=False).returncode:
-            raise Stuck("a later change clashes with taking it out, so it needs doing by hand")
+            raise Clash(BUILT_ON)
         back = build_git(b, "rev-parse", "HEAD")
         build_git(b, "checkout", "-q", "-f", "-B", "jarvis-build", here)
         if build_git(b, *who, "merge", "-q", "-m", "Merge GitHub's %s" % p["branch"], back, ok=False).returncode:
-            raise Stuck("a later change on this computer clashes with taking it out, so it needs doing by hand")
+            raise Clash(BUILT_ON)
         if start == main and push(b, p, c, back, "--dry-run").returncode:
             raise Stuck("GitHub wouldn't take the change from this computer")
         b = update(b["id"], undo_commit=build_git(b, "rev-parse", "jarvis-build"), back=back if start == main else None,
@@ -1300,6 +1336,9 @@ def heard(q, b):
     said = (b.get("said") or []) + [text]
     if choice is None:
         return None
+    if choice == "undo" and (b.get("no_undo") or not can_undo(b, project_of(b["project"]))):
+        update(b["id"], no_undo=True)
+        return "I can't: %s. It stays live, and nothing has changed. To take it out, ask for that as a new feature." % BUILT_ON
     if b.get("cloud"):
         return heard_cloud(b, choice, text)
     if choice in ("yes", "again"):
@@ -1382,6 +1421,11 @@ def look_at_queue():
         elif b["stage"] == "live" and time.time() > b["live_at"] + UNDO_DAYS * 86400:
             withdraw(b)
             update(b["id"], stage="finished")
+        elif b["stage"] == "live":
+            try:
+                check_undo(b)
+            except Stuck as exc:           # its project is gone from the settings, or git is unhappy
+                log("%s: %s" % (b["title"], exc))
 
 
 def withdraw(b):
@@ -1456,6 +1500,10 @@ def do(job, b):
         why = str(exc) if isinstance(exc, (Stuck, cloud.CloudError)) else "something went wrong here (%s)" % type(exc).__name__
         with state() as builds:
             stage = builds[b["id"]]["stage"]
+        if isinstance(exc, Clash):         # found out only on GitHub's side, or a change came in meanwhile
+            ask(b, "live", '"%s" can\'t be taken out: %s. It stays live, and nothing has changed. Reply OK.' % (short(b["title"], 80), why),
+                no_undo=True)
+            return
         if stage == "undoing":
             ask(b, "live", 'I couldn\'t take out "%s": %s. Reply undo it to try again, or fine.' % (short(b["title"], 60), why))
             return

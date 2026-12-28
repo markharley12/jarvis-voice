@@ -217,7 +217,9 @@ readable only by you. That file keeps each note's text.
 Optional. For the projects you list, `server/builder.py` asks on the phone
 whether to build each small feature in the queue. On a yes it builds it, serves
 a trial copy on your tailnet and asks again: *go live*, *drop it*, or what to
-change. *Undo it* takes a live one out again. It never pushes.
+change. *Undo it* takes a live one out again, until a later change builds on it; then the
+offer is withdrawn and **Waiting** says why. It never pushes. Its commits use the
+name and address that git has for that project.
 
 **What keeps it in bounds**
 

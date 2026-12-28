@@ -417,6 +417,25 @@ def test_cloud_changed_after_the_trial():
         assert "sneaky" in box.page() and "old" in box.on_github() and not box.live()
 
 
+def test_cloud_undo_that_clashes_on_github():
+    """GitHub has a later change on top that this computer hasn't seen: nothing changes on either side, and undo isn't offered again."""
+    with cloudbox() as box:
+        box.to_ready()
+        box.reply("ready to try", "merge it")
+        box.asked("is live, and merged")
+        head, work = box.git("rev-parse", "HEAD"), box.path("else")
+        subprocess.run(["git", "clone", "-q", box.hub.folder, work], check=True)
+        with open(os.path.join(work, "page.html"), "w") as fh:
+            fh.write("<html><body>cloudy, and more</body></html>\n")
+        subprocess.run(["git", "-C", work, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "more"], check=True)
+        subprocess.run(["git", "-C", work, "push", "-q", "origin", "HEAD:main"], check=True)
+        box.reply("is live, and merged", "undo it")
+        assert "a later change builds on it. It stays live" in box.asked("can't be taken out")["asking"]
+        assert box.git("rev-parse", "HEAD") == head and "and more" in box.on_github() and "cloudy" in box.live()
+        assert "I can't" in box.reply("can't be taken out", "undo it")
+        assert "private" not in box.git("log", "--format=%ae %ce")
+
+
 def test_cloud_merged_or_closed_on_github():
     for how in ("merge", "squash"):
         with cloudbox() as box:

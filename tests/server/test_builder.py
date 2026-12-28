@@ -406,6 +406,63 @@ def test_builder_forgets_a_question_it_lost_track_of():
         shutil.rmtree(box.state, ignore_errors=True)
 
 
+def test_builder_commits_as_the_project_does():
+    """The copy lost the project's own git address, so commits meant for public GitHub had this computer's (28 Dec 2026)."""
+    box = Box()
+    try:
+        for k in [k for k in box.env if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:
+            del box.env[k]
+        box.env["GIT_CONFIG_GLOBAL"] = box.path("gitconfig")
+        with open(box.path("gitconfig"), "w") as fh:
+            fh.write("[user]\n\tname = Sam\n\temail = sam.private@example.com\n")
+        box.feature("write page.html x")
+        box.start()
+        box.reply("Shall I build it?", "yes")
+        box.reply("ready to try", "go live")
+        box.reply("is live", "undo it")
+        box.asked("is out again")
+        assert set(box.git("log", "--format=%an %ae %cn %ce").split("\n")) == {"Test test@example.com Test test@example.com"}
+        assert box.git("rev-list", "--count", "HEAD") == "3"
+    finally:
+        box.stop()
+        box.outside.close()
+        shutil.rmtree(box.state, ignore_errors=True)
+
+
+def test_builder_undo_that_cant_work():
+    """Once a later change builds on it, "undo it" can only clash: the offer goes, and a reply that beat it changes nothing (28 Dec 2026)."""
+    def later(box, name, text):
+        with open(os.path.join(box.project, name), "w") as fh:
+            fh.write(text)
+        box.git("add", "-A")
+        box.git("commit", "-q", "-m", "later")
+        return box.git("rev-parse", "HEAD")
+
+    for in_time in (True, False):
+        with builder("write page.html mine") as box:
+            box.reply("Shall I build it?", "yes")
+            box.reply("ready to try", "go live")
+            q = box.asked("is live")
+            later(box, "notes.txt", "elsewhere")
+            time.sleep(1.5)
+            assert box.store.get(q["id"])["status"] == "waiting", "an unrelated change is no reason"
+            if in_time:
+                box.stop()                     # so that the reply gets there first
+            head = later(box, "page.html", "<html><body>mine, and more</body></html>\n")
+            if in_time:
+                box.store.reply(q["id"], 1, "r", "undo it")
+                box.start()
+                box.until(lambda: box.store.get(q["id"])["status"] == "done")
+                assert "I can't: a later change builds on it. It stays live" in box.store.get(q["id"])["message"]
+            else:
+                box.until(lambda: box.store.get(q["id"])["status"] == "cancelled")
+            box.until(lambda: box.builds()["note-aaaaaaaa"].get("no_undo"))
+            assert box.git("rev-parse", "HEAD") == head and box.git("status", "--porcelain") == ""
+            label = subprocess.run([sys.executable, "-c", "import waiting; print(waiting.view()['features'][0]['label'])"], cwd=SERVER,
+                                   env=box.env, capture_output=True, text=True, check=True).stdout
+            assert "can't be undone" in label, label
+
+
 def test_builder_going_live_goes_wrong():
     """Its commands fail: the old version is put back. Unsaved changes in the folder: it waits."""
     with builder("write page.html DIES") as box:

@@ -103,7 +103,9 @@ def features(base=None):
                 "state": b["stage"] if b else "large" if e["size"] == "large" else "kept", "link": None}
         if b and not (b["stage"] == "left" and e and e["size"] == "large"):
             item["label"] = STAGES.get(b["stage"], b["stage"])
-            if b.get("cloud"):
+            if b["stage"] == "live" and b.get("no_undo"):
+                item["label"] = "Live. It can't be undone by itself now: %s" % builder.BUILT_ON
+            elif b.get("cloud"):
                 item.update(state=LOOKS.get(b["stage"], b["stage"]), label=cloud_label(b), link=cloud_link(b, p, base))
             elif b["stage"] == "building" and b.get("progress"):
                 item["step"], item["steps"], item["label"] = progress(b)

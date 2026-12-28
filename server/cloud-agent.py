@@ -198,6 +198,9 @@ def check(name):
     else:
         print('--  couldn\'t confirm that this computer can push there, which "merge it" needs%s' % (
             ": " + r.stderr.strip().split("\n")[-1] if r else ". Run git fetch in the folder and check again"))
+    if not builder.git(p["folder"], "config", "user.email", ok=False).stdout.strip().endswith("@users.noreply.github.com"):
+        print("--  small features built here are committed with an address that isn't GitHub's no-reply one, and pushing them "
+              'would show it. To change that: git -C %s config user.email "%s"' % (p["folder"], cloud.commit_as(c)[1]))
     if not (p.get("checks") and p.get("trial")):
         print("--  no checks or no trial in the settings, so its pull requests are looked at on GitHub, not tried here")
     return 0
