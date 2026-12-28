@@ -70,6 +70,7 @@ that ran without a question is in the turn log as `auto-allow`.
 | Server | `server/voice_agent_server.py` | Python 3, standard library only. Serves the API, the web page, and runs `claude -p` per turn |
 | Wake word worker | `server/wake_word_worker.py` | [openWakeWord](https://github.com/dscripka/openWakeWord) in its own venv, run by the server |
 | Phone questions | `server/phone-question.py`, `phone_questions.py`, `phone_answers.py` | The command, the store, and the sessions that act on answers |
+| Inbox | `server/inbox.py`, `jarvis-inbox.service`, `jarvis-inbox.timer` | Picks up notes saved from Claude chats and hands them to other apps |
 | Setup | `server/setup.sh`, `server/voice-agent.service` | Builds whisper.cpp, installs a systemd user service, adds the `/voice` tailnet mount |
 | Android app | `android/` | Kotlin, no AndroidX, min Android 10 (API 29) |
 | App core logic | `android/app/src/main/java/app/jarvisvoice/core/` | Plain Kotlin, no Android code: tested on the JVM |
@@ -154,6 +155,61 @@ adds a round: the question as asked, the answer, when it was written and
 received, the files edited and the commit. `asking` is the current question,
 which differs from `question` after a follow-up.
 
+## Inbox
+
+A chat with Claude on any device can leave a note for later: ask it to save a
+summary as a file in one Google Drive folder. The computer can be off. When it
+is next on, Jarvis reads the new notes, decides what each one is, and hands the
+ones an app can use to that app.
+
+A note is plain text with a label on each line. Only `Topic` and `Summary` are
+expected; a note without a clear `Hint` is sorted by a small model.
+
+```text
+Topic: Completing the square
+Hint: make a course
+Saved: 2026-03-02
+Summary: Went through x^2 + 6x + 5 step by step.
+Unclear: why the 9 is subtracted again
+```
+
+`Hint` is `make a course`, `idea`, `task`, `just a reminder` or `not sure`. A
+kind with an app in the settings is handed over. The others are listed and left
+where they are.
+
+It needs the Google Drive connector in your Claude account, and
+`~/.config/jarvis/inbox.json`. The folder's id is the last part of its address:
+
+```json
+{"folder": "<the Drive folder's id>",
+ "apps": {"course": {"name": "Rabbit Hole", "url": "http://127.0.0.1:8791"}}}
+```
+
+`server/setup.sh inbox` then installs a timer that runs `server/inbox.py run`
+two minutes after the computer starts and every hour. `list`, `as` (correct a
+note's kind) and `retry` are the other commands.
+
+**What the reading session may do.** Search and read in Drive, nothing else: no
+shell, web or files, and nothing in Drive is changed or deleted. Notes that
+have been dealt with are remembered in `inbox.json` in the state folder,
+readable only by you. That file keeps each note's text.
+
+### Handing a note to an app
+
+An app takes notes at `POST <url>/api/note` with `{"id", "text"}`, and says how
+one is getting on at `GET <url>/api/note?id=...`. Both answer with
+`{"id", "state", "message", "reason", "title", "link"}`.
+
+| `state` | What Jarvis does |
+| ------- | ---------------- |
+| `building`, `waiting` | Asks again on the next run |
+| `done` | Finished. `title` and `link` say what was made |
+| `failed` | If `reason` is `error`, sends it again with `"retry": true`, three times in all. Any other reason is final |
+
+The same `id` must never be built twice, so a note can safely be sent again. A
+400 or 413 means the note can never be used; if the app can't be reached, the
+note waits.
+
 ## Setting up the server
 
 Needs Linux with systemd, Python 3.10+,
@@ -201,6 +257,7 @@ All optional, set in the environment (the service template sets the first two).
 | `VOICE_AGENT_WAKE_PYTHON` | `~/.venvs/wakeword/bin/python3` | The wake-word venv |
 | `VOICE_AGENT_STATE_DIR` | `~/.claude/voice-agent` | Chats, settings and the turn log |
 | `VOICE_AGENT_ANSWER_COMMIT` | `1` | `0` leaves the edits from phone answers uncommitted |
+| `JARVIS_INBOX_CONFIG` | `~/.config/jarvis/inbox.json` | The [inbox](#inbox) settings |
 | `WAKE_THRESHOLD` | `0.5` | openWakeWord score that counts as "Hey Jarvis" |
 
 Without whisper.cpp, the web page falls back to the phone browser's own speech

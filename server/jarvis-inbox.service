@@ -1,0 +1,8 @@
+# A template: `server/setup.sh inbox` fills in the @...@ value and installs it
+# with jarvis-inbox.timer in ~/.config/systemd/user/.
+[Unit]
+Description=Jarvis inbox: pick up notes saved from Claude chats
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 @INBOX@ run

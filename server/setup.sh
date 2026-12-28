@@ -5,6 +5,7 @@
 #   VOICE_AGENT_WORKDIR=~/notes server/setup.sh   # everything
 #   server/setup.sh whisper    # only build whisper.cpp + fetch the model
 #   server/setup.sh service    # only install and start the service + the /voice mount
+#   server/setup.sh inbox      # only install and start the inbox timer (not part of "everything")
 #   server/setup.sh test       # a typed turn against the running service
 #
 # Downloads, both printed before they start:
@@ -64,6 +65,17 @@ step_service() {
   fi
 }
 
+step_inbox() {
+  local units="$HOME/.config/systemd/user" conf="${JARVIS_INBOX_CONFIG:-$HOME/.config/jarvis/inbox.json}"
+  [ -f "$conf" ] || { echo "write $conf first: see Inbox in the README" >&2; exit 1; }
+  mkdir -p "$units"
+  sed -e "s|@INBOX@|$HERE/inbox.py|" "$HERE/jarvis-inbox.service" > "$units/jarvis-inbox.service"
+  cp "$HERE/jarvis-inbox.timer" "$units/jarvis-inbox.timer"
+  systemctl --user daemon-reload
+  systemctl --user enable --now jarvis-inbox.timer
+  systemctl --user --no-pager list-timers jarvis-inbox.timer
+}
+
 step_test() {
   echo "==> state:"
   curl -s "localhost:$PORT/voice/api/state"; echo
@@ -76,7 +88,8 @@ step_test() {
 case "${1:-all}" in
   whisper) step_whisper ;;
   service) step_service ;;
+  inbox)   step_inbox ;;
   test)    step_test ;;
   all)     step_whisper; step_service; step_test ;;
-  *) echo "usage: $0 [all|whisper|service|test]" >&2; exit 64 ;;
+  *) echo "usage: $0 [all|whisper|service|inbox|test]" >&2; exit 64 ;;
 esac

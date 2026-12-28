@@ -23,6 +23,8 @@ deterministic, so it is made once). Needs: the wakeword venv (numpy, scipy,
 openwakeword), piper, node, and Google Chrome with playwright-core.
 Nothing here touches the live service, its state or its session.
 """
+import contextlib
+import http.server
 import json
 import os
 import shutil
@@ -30,6 +32,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.error
@@ -1275,6 +1278,207 @@ def test_question_survives_the_computer_going_off():
             srv2.stop()
     finally:
         srv.close()
+
+
+# ---------------------------------------------------------------- the inbox
+class Inbox:
+    """inbox.py with a fake Drive, a stand-in app and its own state folder."""
+    def __init__(self):
+        self.state = tempfile.mkdtemp(prefix="voice-test-inbox-")
+        self.folder, self.files, self.trouble = "folder-0123456789", {}, None
+        self.posts, self.states = [], {}
+        self.http_error = None
+        box = self
+
+        class App(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, code, body):
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+            def do_GET(self):
+                nid = self.path.split("id=")[1]
+                known = nid in box.states
+                self.answer(200 if known else 404, dict({"id": nid}, **box.states.get(nid, {"error": "?"})))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                box.posts.append(body)
+                if box.http_error:
+                    self.answer(box.http_error, {"error": "no good"})
+                    return
+                box.states.setdefault(body["id"], {"state": "building", "message": "Queued.", "reason": None})
+                self.answer(200, dict({"id": body["id"]}, **box.states[body["id"]]))
+
+        self.app = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+        threading.Thread(target=self.app.serve_forever, daemon=True).start()
+        self.write("conf.json", {"folder": self.folder, "apps": {
+            "course": {"name": "Rabbit Hole", "url": "http://127.0.0.1:%d" % self.app.server_port}}})
+
+    def write(self, name, data):
+        with open(os.path.join(self.state, name), "w") as fh:
+            json.dump(data, fh)
+
+    def add(self, fid, text, **more):
+        self.files[fid] = dict({"title": fid, "text": text, "mimeType": "text/plain"}, **more)
+
+    def run(self, *args, ok=True):
+        self.write("drive.json", {"folder": self.folder, "files": self.files, "trouble": self.trouble})
+        env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
+                   JARVIS_INBOX_CONFIG=os.path.join(self.state, "conf.json"),
+                   FAKE_DRIVE=os.path.join(self.state, "drive.json"),
+                   FAKE_CLAUDE_LOG=os.path.join(self.state, "calls.jsonl"))
+        done = subprocess.run(["python3", os.path.join(SCRIPTS, "inbox.py"), *(args or ("run",))], env=env,
+                              capture_output=True, text=True, timeout=60)
+        assert (done.returncode == 0) == ok, done.stdout + done.stderr
+        return done.stdout + done.stderr
+
+    def notes(self):
+        with open(os.path.join(self.state, "inbox.json")) as fh:
+            return json.load(fh)["notes"]
+
+    def calls(self):
+        with open(os.path.join(self.state, "calls.jsonl")) as fh:
+            return [json.loads(l) for l in fh]
+
+    def close(self):
+        self.app.shutdown()
+        self.app.server_close()
+        shutil.rmtree(self.state, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def inbox():
+    box = Inbox()
+    try:
+        yield box
+    finally:
+        box.close()
+
+
+COURSE = "Topic: Sums\nHint: make a course\nSummary: adding up."
+
+
+def test_inbox_routes_by_hint():
+    """A course note goes to the app word for word; an idea stays; a note with
+    no hint is sorted by a model. Other folders, bins and folders are skipped."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.add("note-bbbbbbbb", "Topic: Shed\nHint: idea\nSummary: a course of bricks.")
+        box.add("note-cccccccc", "Topic: Old\nSummary: Suggested course: primes.")
+        box.add("note-dddddddd", COURSE, parentId="elsewhere")
+        box.add("note-eeeeeeee", COURSE, trashed=True)
+        box.add("note-ffffffff", COURSE, mimeType="application/vnd.google-apps.folder")
+        box.run()
+        assert [(p["id"], p["text"]) for p in box.posts] == [
+            ("note-aaaaaaaa", COURSE), ("note-cccccccc", box.files["note-cccccccc"]["text"])], box.posts
+        assert "retry" not in box.posts[0]
+        got = {k: (n["title"], n["kind"], n["status"]) for k, n in box.notes().items()}
+        assert got == {"note-aaaaaaaa": ("Sums", "course", "sent"), "note-bbbbbbbb": ("Shed", "idea", "kept"),
+                       "note-cccccccc": ("Old", "course", "sent")}, got
+        assert os.stat(os.path.join(box.state, "inbox.json")).st_mode & 0o77 == 0
+        assert "Shed" in box.run("list")
+        assert "looked at" not in box.run()        # Drive's nextPageToken is there even on the last page
+
+
+def test_inbox_sessions_can_only_read():
+    """No session gets a built-in tool, and only Drive's search or read is approved."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", "Topic: Sums\nSummary: hm.")
+        box.run()
+        calls = box.calls()
+        assert len(calls) == 3, calls
+        for call in calls:
+            argv = call["argv"]
+            assert argv[argv.index("--tools") + 1] == "" and "disableAllHooks" in " ".join(argv)
+            if "--json-schema" in argv:
+                assert "--allowedTools" not in argv and "--strict-mcp-config" in argv
+            else:
+                assert argv[argv.index("--allowedTools") + 1].endswith(("search_files", "read_file_content"))
+                assert argv[argv.index("--allowedTools") + 2] == "--disallowedTools"
+
+
+def test_inbox_note_is_built_once():
+    """Later runs ask how it's going and neither read nor send the note again."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.run()
+        box.run()
+        box.states["note-aaaaaaaa"] = {"state": "done", "message": "Ready.", "title": "Sums", "link": "#x"}
+        assert "done" in box.run()
+        box.run()
+        note = box.notes()["note-aaaaaaaa"]
+        assert (note["status"], note["made"], note["link"]) == ("done", "Sums", "#x"), note
+        assert len(box.posts) == 1 and len(box.calls()) == 5, box.calls()      # 4 lists, 1 read
+
+
+def test_inbox_waits_for_the_app():
+    """The app being off, or in trouble, loses nothing; nor does it forgetting the note."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.http_error = 503
+        assert "Waiting for Rabbit Hole" in box.run()
+        assert box.notes()["note-aaaaaaaa"]["status"] == "ready"
+        box.http_error = None
+        box.run()
+        assert box.notes()["note-aaaaaaaa"]["status"] == "sent"
+        box.states.clear()
+        box.run()
+        assert len(box.posts) == 3 and "retry" not in box.posts[-1]
+
+
+def test_inbox_failures():
+    """An error is retried, three goes in all, then by hand; not-maths and a refusal are final."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.states["note-aaaaaaaa"] = {"state": "failed", "reason": "error", "message": "Oops."}
+        for _ in range(5):
+            box.run()
+        assert [p.get("retry") for p in box.posts] == [None, True, True], box.posts
+        assert box.notes()["note-aaaaaaaa"]["status"] == "failed"
+        box.run("retry", "note-aaaaaaaa")
+        box.states["note-aaaaaaaa"] = {"state": "building"}
+        box.run()
+        assert box.posts[-1]["retry"] is True and box.notes()["note-aaaaaaaa"]["status"] == "sent"
+        box.add("note-bbbbbbbb", COURSE)
+        box.states["note-bbbbbbbb"] = {"state": "failed", "reason": "not-maths", "message": "It's about bread."}
+        box.run()
+        assert box.notes()["note-bbbbbbbb"]["status"] == "failed"
+        box.add("note-cccccccc", COURSE)
+        box.http_error = 400
+        assert "refused it: no good" in box.run()
+
+
+def test_inbox_drive_trouble_is_reported():
+    """Drive failing is an error the timer's log shows, and what is already waiting still goes."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.http_error = 503
+        box.run()
+        box.http_error, box.trouble = None, "Not logged in"
+        assert "Not logged in" in box.run(ok=False)
+        assert box.notes()["note-aaaaaaaa"]["status"] == "sent"
+
+
+def test_inbox_kind_corrected_by_hand():
+    with inbox() as box:
+        box.add("note-aaaaaaaa", "Topic: Sums\nHint: idea\nSummary: adding.")
+        box.run()
+        box.run("as", "note-aaaaaaaa", "course")
+        box.run()
+        assert len(box.posts) == 1
+        assert "already has" in box.run("as", "note-aaaaaaaa", "idea", ok=False)
+
+
+def test_inbox_file_never_overwritten_when_broken():
+    with inbox() as box:
+        with open(os.path.join(box.state, "inbox.json"), "w") as fh:
+            fh.write("{oops")
+        assert "isn't valid JSON" in box.run(ok=False)
+        assert open(os.path.join(box.state, "inbox.json")).read() == "{oops"
 
 
 # ---------------------------------------------------------------- runner

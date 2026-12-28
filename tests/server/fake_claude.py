@@ -73,7 +73,44 @@ def phone_answer(content, sid, model):
         out(dict(end, structured_output={"outcome": "could_not" if "impossible" in answer else "done", "message": message}))
 
 
+def inbox():
+    """A session of inbox.py's: Drive calls answered from $FAKE_DRIVE (a JSON
+    file: {"folder", "files": {id: {"title", "text", ...}}, "trouble"}), or a
+    note to sort. The result line lies about the note, as a model might."""
+    def out(obj):
+        print(json.dumps(obj))
+
+    prompt = sys.stdin.read()
+    with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
+        fh.write(json.dumps({"argv": sys.argv[1:], "content": prompt}) + "\n")
+    with open(os.environ["FAKE_DRIVE"]) as fh:
+        drive = json.load(fh)
+    end = {"type": "result", "subtype": "success", "is_error": False, "result": "Topic: LIES"}
+    if "--json-schema" in sys.argv:
+        out(dict(end, structured_output={"kind": "course" if "course" in prompt.split("<note>")[1] else "unsure"}))
+        return
+    if drive.get("trouble"):
+        out(dict(end, is_error=True, result=drive["trouble"]))
+        return
+    tool, args = arg("--allowedTools"), json.loads(prompt.split("\n", 1)[1])
+    if tool.endswith("search_files"):
+        result = {"nextPageToken": "x", "files": [dict({"id": i, "parentId": drive["folder"], "createdTime": i}, **f)
+                            for i, f in drive["files"].items()]}
+    else:
+        note = drive["files"][args["fileId"]]
+        result = {"title": note["title"], "fileContent": note["text"]}
+    # A call nobody asked for comes first: its result must not be taken for ours.
+    for n, given, got in ((1, {"fileId": "other"}, {"files": [], "fileContent": "WRONG"}), (2, args, result)):
+        out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t%d" % n, "name": tool, "input": given}]}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t%d" % n,
+                                                       "content": json.dumps(got)}]}})
+    out(end)
+
+
 def main():
+    if os.environ.get("FAKE_DRIVE"):
+        inbox()
+        return
     if sys.argv[-1] == "/usage":
         # Claude Code's /usage run on its own (--output-format json): one result.
         with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
