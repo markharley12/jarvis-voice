@@ -618,7 +618,13 @@ class MainActivity : Activity() {
         }, "jarvis-waiting-watch").start()
     }
 
-    private fun refreshWaiting(sheet: Sheet, busy: String?, first: (Client) -> String) {
+    /** The inbox's switch (v0.14). Switching it on checks at once, for what was saved while it was off. */
+    private fun switchInbox(sheet: Sheet, on: Boolean) =
+        refreshWaiting(sheet, null, lost = "The PC can't be reached, so the inbox wasn't changed. Try again when it's back.",
+            then = { if (on) refreshWaiting(sheet, "Checking the inbox…") { it.checkInbox() } }) { it.pauseInbox(!on); "" }
+
+    /** [lost] is what to say if the PC can't be reached; [then] runs if all went well. */
+    private fun refreshWaiting(sheet: Sheet, busy: String?, lost: String? = null, then: () -> Unit = {}, first: (Client) -> String) {
         val c = client() ?: return fillWaiting(sheet, "Set the server URL first (Settings)")
         if (busy != null) fillWaiting(sheet, busy)
         val run = ++waitingRun
@@ -626,16 +632,18 @@ class MainActivity : Activity() {
         // Its own thread: an inbox check can take a minute, and Chats and the rest share [bg].
         Thread({
             var stale = false
+            var ok = false
             val note = try {
                 val said = first(c)
                 val got = c.waiting()
                 Waiting.parse(got)                    // only keep what can be read back
                 prefs.waiting = got
                 PhoneQuestions.exchange(applicationContext)
+                ok = true
                 said
             } catch (e: HttpError) { explain(e) } catch (e: org.json.JSONException) { explain(e) } catch (_: Exception) {
                 stale = true
-                "The PC can't be reached, so this may be out of date" +
+                lost ?: "The PC can't be reached, so this may be out of date" +
                     (if (prefs.waitingAt > 0) " (from ${clock(prefs.waitingAt)})" else "") +
                     ". You can still answer: it's sent when the PC is back."
             }
@@ -644,6 +652,7 @@ class MainActivity : Activity() {
                 if (run == waitingRun) {
                     waitingBusy = false; waitingStale = stale; waitingNote = note
                     if (sheet.dialog.isShowing) fillWaiting(sheet, note)
+                    if (ok) then()
                 }
             }
         }, "jarvis-waiting").start()
@@ -654,6 +663,12 @@ class MainActivity : Activity() {
     private fun fillWaiting(sheet: Sheet, note: String) {
         sheet.body.removeAllViews()
         if (note.isNotBlank()) sheet.text(note, size = 13f)
+        val w = try { Waiting.parse(prefs.waiting) } catch (_: org.json.JSONException) { null }
+        // At the top, because a paused inbox is easy to forget.
+        w?.inbox?.let { box ->
+            sheet.switchRow("Inbox", box.label, on = !box.paused, icon = if (box.paused) "Ⅱ" else "✓",
+                accent = if (box.paused) Palette.AMBER else Palette.GREEN) { on -> switchInbox(sheet, on) }
+        }
         val now = System.currentTimeMillis()
         val (due, later) = PhoneQuestions.all(this).partition { it.answered || it.askAt <= now }
         sheet.section("Questions for you")
@@ -665,7 +680,7 @@ class MainActivity : Activity() {
         }
         for (q in later) sheet.row(q.question, "Comes up ${clock(q.askAt)}", icon = "◷", accent = Palette.VIOLET) { ask(q.id) { waiting() } }
 
-        val w = try { Waiting.parse(prefs.waiting) } catch (_: org.json.JSONException) { return }
+        if (w == null) return
         w.trouble?.let { sheet.text("Some of this is missing: $it", Palette.RED, 13f) }
         sheet.section("Features")
         if (w.features.isEmpty()) sheet.text("None in the queue.")
