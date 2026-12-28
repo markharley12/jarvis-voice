@@ -191,6 +191,18 @@ class Client(base: String) {
     /** Claude Code's /compact on the active chat: summarised, so later messages re-read less. Can take a minute. */
     fun compact(): JSONObject = postJson("/api/chats/compact", JSONObject(), 330_000)
 
+    // ---- v0.11: phone questions
+
+    fun questions(): List<ServerQuestion> = getJson("/api/questions").optJSONArray("questions").let { a ->
+        (0 until (a?.length() ?: 0)).map { ServerQuestion.parse(a!!.getJSONObject(it)) }
+    }
+
+    /** Hand over the reply to a question. Returning means it's saved on the PC; the same [replyId] can be sent again safely. */
+    fun replyQuestion(id: String, round: Int, replyId: String, text: String, repliedAt: Long) {
+        postJson("/api/questions/reply", JSONObject().put("id", id).put("round", round).put("reply_id", replyId)
+            .put("text", text).put("replied_at", repliedAt), 15_000)
+    }
+
     /** Diagnostics: one "client:" line in the server's journal. Never throws. */
     fun log(event: String, fields: Map<String, Any?> = emptyMap()) {
         try {

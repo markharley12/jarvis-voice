@@ -11,8 +11,8 @@ android {
         applicationId = "app.jarvisvoice"
         minSdk = 29          // foreground service types need 29+
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.10"
+        versionCode = 11
+        versionName = "0.11"
         // The Pixel is arm64; the emulator is x86_64. Other ABIs only add size.
         // -Pphone builds arm64 only: small enough to send as a file (<30 MB).
         ndk { abiFilters += if (project.hasProperty("phone")) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64") }

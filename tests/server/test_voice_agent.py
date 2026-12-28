@@ -137,8 +137,8 @@ def pcm16k(key, pad=True):
 
 # ---------------------------------------------------------------- test server
 class TestServer:
-    def __init__(self):
-        self.state = tempfile.mkdtemp(prefix="voice-test-state-")
+    def __init__(self, state=None):
+        self.state = state or tempfile.mkdtemp(prefix="voice-test-state-")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -154,7 +154,8 @@ class TestServer:
         os.chmod(FAKE_CLAUDE, 0o755)
         env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
                    VOICE_AGENT_PROJECTS_DIR=self.projects, VOICE_AGENT_CLAUDE_SETTINGS=desk,
-                   FAKE_CLAUDE_LOG=self.fake_log)
+                   FAKE_CLAUDE_LOG=self.fake_log, VOICE_AGENT_ANSWER_RETRY="0.3",
+                   FAKE_CLAUDE_TROUBLE=os.path.join(self.state, "trouble"))
         self.proc = subprocess.Popen(["python3", SERVER, "--port", str(self.port)], env=env,
                                      stdout=open(self.log_path, "w"), stderr=subprocess.STDOUT,
                                      start_new_session=True)
@@ -217,12 +218,15 @@ class TestServer:
         with open(self.log_path) as fh:
             return fh.read()
 
-    def close(self):
+    def stop(self):
         try:
             os.killpg(self.proc.pid, 15)     # the server and its wake worker
         except OSError:
             pass
         self.proc.wait(timeout=5)
+
+    def close(self):
+        self.stop()
         shutil.rmtree(self.state, ignore_errors=True)
 
 
@@ -1022,6 +1026,255 @@ def test_browser_model_and_chats(srv):
     assert "continuing “Oldest chat for the page.”" in out["log"], out["log"]
     assert any(i.startswith(vas.REPO.replace(HOME, "~", 1)) and "can continue" in i for i in t["projects"]), t["projects"]
     srv.post("/voice/api/settings", json_body({"model": ""}))
+
+
+# ---------------------------------------------------------------- phone questions (28 Dec 2026)
+def git(*args):
+    return subprocess.run(["git", "-C", vas.REPO, *args], capture_output=True, text=True, check=True).stdout
+
+
+def notes_repo():
+    """The throwaway working folder as a git repo with a few notes in it."""
+    if not os.path.isdir(os.path.join(vas.REPO, ".git")):
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        os.makedirs(os.path.join(vas.REPO, "Scripts"), exist_ok=True)
+        for name in ("shed.md", "tasks.md", "Scripts/tool.py"):
+            with open(os.path.join(vas.REPO, name), "w") as fh:
+                fh.write("start\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "start")
+
+
+def question_cli(srv, *args, stdin=None, ok=True):
+    r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "phone-question.py"), *args], input=stdin,
+                       capture_output=True, text=True, env=dict(os.environ, VOICE_AGENT_STATE_DIR=srv.state))
+    assert (r.returncode == 0) == ok, r.stdout + r.stderr
+    return r.stdout + r.stderr
+
+
+def ask_question(srv, question="Is the shed roof fixed?", context="Record it in shed.md.", when="now"):
+    return question_cli(srv, "add", "--question", question, "--context", context, "--ask-at", when).split()[1].rstrip(":")
+
+
+def questions(srv):
+    code, body = srv.get_private("/voice/api/questions")
+    assert code == 200, code
+    return {q["id"]: q for q in body["questions"]}
+
+
+def send_reply(srv, qid, text, round_=1, reply_id=None, replied_at=None):
+    return srv.post("/voice/api/questions/reply", json_body({
+        "id": qid, "round": round_, "reply_id": reply_id or uuid.uuid4().hex, "text": text,
+        "replied_at": replied_at or int(time.time() * 1000)}))
+
+
+def settled(srv, qid, secs=10, until=lambda q: q["status"] != "working"):
+    end = time.time() + secs
+    while time.time() < end:
+        q = questions(srv)[qid]
+        if until(q):
+            return q
+        time.sleep(0.1)
+    raise AssertionError("still %s\n%s" % (q, srv.log()))
+
+
+def stored(srv, qid):
+    return json.loads(question_cli(srv, "show", qid))
+
+
+def test_question_command(srv):
+    """Saving, changing, listing and cancelling a question; bad input is
+    refused with a reason. The file is readable by the user alone."""
+    sid = "01234567-89ab-cdef-0123-456789abcdef"
+    out = question_cli(srv, "add", "--question", "Has the parcel come?", "--context", "-",
+                       "--ask-at", "2099-03-05 14:00", "--session", sid, stdin="Tick it in tasks.md.\n")
+    qid = out.split()[1].rstrip(":")
+    q = stored(srv, qid)
+    assert (q["context"], q["asked_by"], q["status"]) == ("Tick it in tasks.md.", sid, "waiting"), q
+    assert q["ask_at"].startswith("2099-03-05T14:00:00"), q
+    question_cli(srv, "edit", qid, "--ask-at", "2099-03-05 17:00")
+    assert stored(srv, qid)["ask_at"].startswith("2099-03-05T17:00:00")
+    assert qid in question_cli(srv, "list")
+    assert os.stat(os.path.join(srv.state, "questions.json")).st_mode & 0o77 == 0
+    question_cli(srv, "cancel", qid)
+    assert qid not in question_cli(srv, "list") and qid in question_cli(srv, "list", "--all")
+    assert questions(srv)[qid]["status"] == "cancelled"
+    code, body = send_reply(srv, qid, "yes")
+    assert code == 409 and "withdrawn" in body["error"], body
+    for bad in (["--ask-at", "tomorrow"], ["--ask-at", "2020-01-01 10:00"], ["--ask-at", "2099-03-05"],
+                ["--context", " "], ["--question", "x" * 400], ["--session", "nope"]):
+        args = {"--question": "Q?", "--context": "c", **dict([bad])}
+        question_cli(srv, "add", *[x for kv in args.items() for x in kv], ok=False)
+
+
+def test_question_file_never_overwritten_when_broken():
+    """A questions file that can't be read is left alone, not started afresh: answers are in it."""
+    class Srv:
+        state = tempfile.mkdtemp(prefix="voice-test-state-")
+    path = os.path.join(Srv.state, "questions.json")
+    with open(path, "w") as fh:
+        fh.write('{"questions": [oops')
+    assert "isn't valid JSON" in question_cli(Srv, "add", "--question", "Q?", "--context", "c", ok=False)
+    assert open(path).read() == '{"questions": [oops'
+    shutil.rmtree(Srv.state)
+
+
+def test_question_phone_view_is_private(srv):
+    """The phone gets the question and its time, never the context, and only
+    with the header that another web page can't send."""
+    qid = ask_question(srv, context="SECRET-CONTEXT", when="2099-01-01 09:00")
+    req = urllib.request.Request(srv.base + "/voice/api/questions")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("no header, but answered")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, e.code
+    code, body = srv.get_private("/voice/api/questions")
+    assert "SECRET" not in json.dumps(body)
+    assert set(questions(srv)[qid]) == {"id", "round", "status", "question", "ask_at", "message"}
+    question_cli(srv, "cancel", qid)
+
+
+def test_question_answered_and_committed(srv):
+    """The whole way round: the answer starts a session with the question, the
+    context and when it was written; its edit becomes one commit of that file
+    alone, with other people's staged and unsaved work left as it was."""
+    notes_repo()
+    with open(os.path.join(vas.REPO, "tasks.md"), "a") as fh:
+        fh.write("someone else's half-written line\n")
+    git("add", "tasks.md")
+    voice_chat = srv.get("/voice/api/state")["session"]
+    qid = ask_question(srv)
+    two_days_ago = int((time.time() - 2 * 86400) * 1000)
+    rid = uuid.uuid4().hex
+    code, body = send_reply(srv, qid, "yes, edit shed.md", reply_id=rid, replied_at=two_days_ago)
+    assert code == 200, body
+    assert send_reply(srv, qid, "yes, edit shed.md", reply_id=rid)[0] == 200, "sending it twice must be safe"
+    q = settled(srv, qid)
+    assert q["status"] == "done" and q["message"] == "Recorded: yes, edit shed.md", q
+    assert git("show", "--name-only", "--format=%s", "HEAD").split("\n")[:3] == \
+        ["Phone answer: Is the shed roof fixed?", "", "shed.md"]
+    assert git("status", "--porcelain").strip() == "M  tasks.md", git("status", "--porcelain")
+    call = srv.fake_calls()[-1]
+    for need in ("Is the shed roof fixed?", "Record it in shed.md.", "yes, edit shed.md",
+                 time.strftime("%a %d %b", time.localtime(two_days_ago / 1000))):
+        assert need in call["content"], need
+    assert len(stored(srv, qid)["rounds"]) == 1
+    code, body = send_reply(srv, qid, "no, wait")
+    assert code == 409 and "already been answered" in body["error"], body
+    assert srv.get("/voice/api/state")["session"] == voice_chat, "the voice chat must not change"
+    assert not any(c["id"] == stored(srv, qid)["answer_session"]
+                   for c in srv.get_private("/voice/api/chats")[1]["chats"])
+    git("reset", "-q", "--hard")
+
+
+def test_question_file_with_other_changes_is_not_committed(srv):
+    """A file that already had uncommitted changes is edited but left for the user to commit, and they're told."""
+    notes_repo()
+    with open(os.path.join(vas.REPO, "shed.md"), "a") as fh:
+        fh.write("unfinished\n")
+    head = git("rev-parse", "HEAD")
+    qid = ask_question(srv)
+    send_reply(srv, qid, "edit shed.md")
+    q = settled(srv, qid)
+    assert "Not committed: shed.md" in q["message"], q
+    assert git("rev-parse", "HEAD") == head
+    git("reset", "-q", "--hard")
+
+
+def test_question_session_has_no_shell_or_web(srv):
+    """Nobody is there to approve anything, so the voice approval level must
+    not matter: file tools only, everything else refused, ask-about folders off limits."""
+    notes_repo()
+    srv.post("/voice/api/settings", json_body({"approval": 4}))
+    try:
+        qid = ask_question(srv)
+        send_reply(srv, qid, "shell and blocked Scripts/tool.py")
+        q = settled(srv, qid)
+    finally:
+        srv.post("/voice/api/settings", json_body({"approval": 2}))
+    assert q["message"] == "The shell was refused.", q
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write" and "--strict-mcp-config" in argv
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings["disableAllHooks"] is True
+    for rule in ("Edit(/%s/Scripts/**)", "Write(/%s/.claude/**)"):
+        assert rule % vas.REPO in settings["permissions"]["deny"], rule
+    assert stored(srv, qid)["rounds"][0]["edited"] == [], "a refused edit isn't an edit"
+
+
+def test_question_follow_up(srv):
+    """A follow-up goes back to the phone as the next round, and its answer to the session that asked it."""
+    notes_repo()
+    qid = ask_question(srv)
+    send_reply(srv, qid, "ask again")
+    q = settled(srv, qid)
+    assert (q["status"], q["round"], q["question"]) == ("waiting", 2, "And the mileage?"), q
+    assert send_reply(srv, qid, "late", round_=1)[0] == 409, "a late reply can't answer the follow-up"
+    assert send_reply(srv, qid, "81,000", round_=2)[0] == 200
+    assert settled(srv, qid)["message"] == "Recorded: 81,000"
+    argv = srv.fake_calls()[-1]["argv"]
+    assert argv[argv.index("--resume") + 1] == stored(srv, qid)["answer_session"]
+    costs = [t["cost"] for t in srv.turns() if t.get("phone_question") == qid]
+    assert costs == [0.05, 0.05], costs
+
+
+def test_question_failures_keep_the_answer(srv):
+    """A crash is tried three times, then the user is told and the answer kept;
+    "retry" has another go. Being signed out (28 Dec: the PC's login had
+    expired and nothing said so) isn't counted: it's reported and waited out."""
+    notes_repo()
+    trouble = os.path.join(srv.state, "trouble")
+    open(trouble, "w").close()
+    qid = ask_question(srv)
+    send_reply(srv, qid, "crash")
+    q = settled(srv, qid)
+    assert q["status"] == "failed" and "kept on the computer" in q["message"], q
+    r = stored(srv, qid)["rounds"][0]
+    assert r["answer"] == "crash" and r["failures"] == 3, r
+    other = ask_question(srv)
+    send_reply(srv, other, "signed out")
+    q = settled(srv, other, until=lambda q: q["message"])
+    assert q["status"] == "working" and "needs signing in" in q["message"], q
+    time.sleep(1.5)
+    assert questions(srv)[other]["status"] == "working", "signed out must not use up the attempts"
+    os.remove(trouble)
+    assert settled(srv, other)["status"] == "done"
+    question_cli(srv, "retry", qid)
+    send_reply(srv, ask_question(srv), "nudge")          # wakes the worker sooner than its minute
+    assert settled(srv, qid)["status"] == "done"
+
+
+def test_question_survives_the_computer_going_off():
+    """The server is killed part-way through an answer that has already edited
+    a file. The next start finishes the job, tells Claude it was cut off, and
+    still commits the first attempt's edit."""
+    notes_repo()
+    srv = TestServer()
+    try:
+        trouble = os.path.join(srv.state, "trouble")
+        open(trouble, "w").close()
+        qid = ask_question(srv)
+        send_reply(srv, qid, "slow edit shed.md")
+        end = time.time() + 10
+        while not stored(srv, qid)["rounds"][0].get("edited") and time.time() < end:
+            time.sleep(0.1)
+        time.sleep(0.3)
+        srv.stop()
+        subprocess.run(["pkill", "-f", "fake_claude.py.*json-schema"])   # it has its own process group
+        assert "shed.md" in git("status", "--porcelain")
+        os.remove(trouble)
+        srv2 = TestServer(state=srv.state)
+        try:
+            assert settled(srv2, qid)["status"] == "done"
+            assert "cut off part-way" in srv2.fake_calls()[-1]["content"]
+            assert git("status", "--porcelain").strip() == "", git("status", "--porcelain")
+        finally:
+            srv2.stop()
+    finally:
+        srv.close()
 
 
 # ---------------------------------------------------------------- runner

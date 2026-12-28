@@ -29,6 +29,50 @@ def arg(name):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
 
 
+def phone_answer(content, sid, model):
+    """A session dealing with a phone question's answer (phone_answers.py): it
+    does what the answer's words say, so a test can choose. "edit FILE" adds a
+    line to it; "blocked FILE" tries and is refused; "shell" asks for one;
+    "ask again" is a follow-up; "signed out", "crash" and "slow" are troubles,
+    the first two only while $FAKE_CLAUDE_TROUBLE exists."""
+    def out(obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    answer = re.search(r"<answer>\n(.*)\n</answer>", content, re.S).group(1)
+    trouble = os.path.exists(os.environ.get("FAKE_CLAUDE_TROUBLE") or "/nonexistent")
+    total = TURN_COST * (2 if arg("--resume") else 1)
+    end = {"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+           "result": "", "total_cost_usd": total}
+    out({"type": "system", "subtype": "init", "session_id": sid, "model": model})
+    if "signed out" in answer and trouble:
+        out(dict(end, is_error=True, result="Failed to authenticate: this login reached its time limit. Run `claude auth login`"))
+        return
+    for i, (verb, name) in enumerate(re.findall(r"(edit|blocked) (\S+)", answer)):
+        path = os.path.join(os.getcwd(), name)
+        out({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t%d" % i, "name": "Edit", "input": {"file_path": path}}]}})
+        if verb == "edit":
+            with open(path, "a") as fh:
+                fh.write("from the phone\n")
+        out({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t%d" % i, "is_error": verb == "blocked", "content": "x"}]}})
+    if "slow" in answer and trouble:
+        time.sleep(30)
+    if "crash" in answer and trouble:
+        sys.exit(3)
+    message = "Recorded: " + answer
+    if "shell" in answer:
+        out({"type": "control_request", "request_id": "p1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "true"}}})
+        behavior = json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
+        message = "The shell was %s." % ("refused" if behavior == "deny" else "ALLOWED")
+    if "ask again" in answer:
+        out(dict(end, structured_output={"outcome": "follow_up", "message": "And the mileage?"}))
+    else:
+        out(dict(end, structured_output={"outcome": "could_not" if "impossible" in answer else "done", "message": message}))
+
+
 def main():
     if sys.argv[-1] == "/usage":
         # Claude Code's /usage run on its own (--output-format json): one result.
@@ -49,6 +93,9 @@ def main():
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as fh:
         fh.write(json.dumps({"argv": sys.argv[1:], "content": message.get("content")}) + "\n")
 
+    if "--json-schema" in sys.argv:
+        phone_answer(message["content"], sid, model)
+        return
     folder = os.path.join(os.environ["VOICE_AGENT_PROJECTS_DIR"],
                           re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
     os.makedirs(folder, exist_ok=True)

@@ -276,6 +276,27 @@ class MainActivity : Activity() {
         root.addView(textRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         chrome += textRow
         setContentView(root)
+        askFrom(intent)
+    }
+
+    // A question's notification was tapped: the whole question, and a box for the answer.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        askFrom(intent)
+    }
+
+    private fun askFrom(intent: Intent?) {
+        val id = intent?.getStringExtra(PhoneQuestions.EXTRA_ID) ?: return
+        intent.removeExtra(PhoneQuestions.EXTRA_ID)          // once, not again when the screen is rebuilt
+        val question = PhoneQuestions.question(this, id) ?: return
+        val sheet = Sheet(this, "Jarvis has a question")
+        sheet.text(question, Palette.TEXT, 16f)
+        val box = sheet.input("", "Your answer", "Answer")
+        sheet.buttons("Later" to {}, "Send" to {
+            val t = box.text.toString()
+            if (t.isNotBlank()) { PhoneQuestions.reply(this, id, t); status.text = "Answer saved" }
+        })
+        sheet.show()
     }
 
     private val ui by lazy { Ui(this) }
@@ -300,6 +321,7 @@ class MainActivity : Activity() {
         showQuestion(Bus.question)
         showChat()
         if (prefs.url.startsWith("http")) refreshChat()
+        PhoneQuestions.start(this)
     }
 
     // Back from the system's "Display over other apps" page: the bubble may
@@ -553,6 +575,7 @@ class MainActivity : Activity() {
             if (!u.startsWith("http")) status.text = "The URL starts with https://"
             else {
                 prefs.url = u
+                PhoneQuestions.start(this)
                 redraw()
                 then?.invoke() ?: refreshChat()
             }
@@ -740,6 +763,14 @@ class MainActivity : Activity() {
         sheet.section("More")
         sheet.row("Voice commands", "What you can say, and what it does", icon = "“", accent = Palette.VIOLET) { voiceCommands() }
         sheet.row("Usage", "Cost today, this week and this chat", icon = "$", accent = Palette.GREEN) { usage() }
+
+        sheet.section("Questions")
+        val free = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        sheet.row("Battery use", if (free) "Questions are fetched about every 15 minutes"
+            else "Set to Unrestricted, and turn off “Pause app activity if unused”, so questions arrive on time",
+            icon = "?", accent = Palette.AMBER, value = if (free) "Unrestricted" else "Limited") {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")))
+        }
         sheet.show()
     }
 

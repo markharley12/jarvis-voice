@@ -60,6 +60,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+import phone_answers
+import phone_questions
+
 HOME = os.path.expanduser("~")
 # The folder Claude works in: its CLAUDE.md applies, and files in it may be
 # read and edited without asking.
@@ -1325,7 +1328,7 @@ def list_chats(limit=40):
     chats = {}
     for i, t in enumerate(turn_log()):
         sid = t.get("session")
-        if not sid:
+        if not sid or t.get("phone_question"):
             continue
         c = chats.setdefault(sid, {"id": sid, "first": t.get("prompt"), "started": t.get("at"),
                                    "turns": 0})
@@ -1388,7 +1391,7 @@ def list_sessions(project, limit=60):
     folder = os.path.join(PROJECTS_DIR, project)
     if not os.path.isdir(folder):
         return None
-    voice = {t.get("session") for t in turn_log()}
+    voice = {t.get("session") for t in turn_log() if not t.get("phone_question")}
     current = load_state().get("session_id")
     files = [f for f in os.listdir(folder) if f.endswith(".jsonl") and SESSION_ID.match(f[:-6])]
     files.sort(key=lambda f: os.path.getmtime(os.path.join(folder, f)), reverse=True)
@@ -1411,7 +1414,7 @@ def open_chat(sid, held=False):
         return 404, {"error": "no such chat in the working folder"}
     if not held and _turn_lock.locked():
         return 409, {"error": "a turn is running"}
-    voice = sid in {t.get("session") for t in turn_log()}
+    voice = sid in {t.get("session") for t in turn_log() if not t.get("phone_question")}
 
     def change(state):
         chats = state.setdefault("chats", {})
@@ -1803,6 +1806,16 @@ def run_command(command, emit):
 # HTTP
 # --------------------------------------------------------------------------
 
+# Phone questions (28 Dec 2026): facts asked for on the phone at the right time,
+# each answer dealt with by its own Claude session. See phone_questions.py (the
+# store) and phone_answers.py (the sessions). They never touch the voice chat:
+# not its session, its lock or its approval level.
+_answers = phone_answers.Worker(
+    REPO,
+    lambda: {"claude": CLAUDE, "user": USER, "ask_dirs": ASK_DIRS, "model": desk_defaults()[0]},
+    lambda entry: log_turn(entry))
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1843,12 +1856,12 @@ class Handler(BaseHTTPRequestHandler):
                              "pending_question": _pending["id"],
                              "wake": _wake.available(),
                              # v0.7: what this server can do, so a client can hide the rest.
-                             "features": ["settings", "chats", "browse", "usage"],
+                             "features": ["settings", "chats", "browse", "usage", "questions"],
                              "settings": settings_view(state),
                              "chat": {"id": sid, "context": info.get("context"), "model": info.get("model"),
                                       "origin": info.get("origin")}})
         elif path.endswith(("/api/chats", "/api/projects", "/api/sessions", "/api/transcript", "/api/usage",
-                            "/api/usage/plan")):
+                            "/api/usage/plan", "/api/questions")):
             # These return what was said in past sessions, so like every POST
             # they need the header: a page on another site can't send it
             # without a CORS preflight, which this server never answers.
@@ -1872,6 +1885,11 @@ class Handler(BaseHTTPRequestHandler):
                                  "context": meta.get("context"), "cost": meta.get("cost"),
                                  "resumable": query.get("project", REPO_PROJECT) == REPO_PROJECT,
                                  "messages": read_transcript(tp)})
+            elif path.endswith("/api/questions"):
+                try:
+                    self._json(200, {"questions": phone_questions.phone_view()})
+                except phone_questions.QuestionError as exc:
+                    self._json(exc.code, {"error": str(exc)})
             elif path.endswith("/api/usage/plan"):
                 try:
                     self._json(200, plan_usage())
@@ -1959,6 +1977,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._json(200, {"ok": True, "previous": new_chat()})
+        elif path.endswith("/api/questions/reply"):
+            # An answer to a phone question. A 200 means it's saved on disk;
+            # until then the phone keeps it and sends it again.
+            try:
+                p = json.loads(body or b"{}")
+                q = phone_questions.reply(str(p["id"]), int(p["round"]), str(p.get("reply_id") or ""),
+                                          str(p.get("text") or ""), p.get("replied_at"))
+            except phone_questions.QuestionError as exc:
+                self._json(exc.code, {"error": str(exc)})
+                return
+            except (ValueError, KeyError, TypeError) as exc:
+                self._json(400, {"error": "bad request: %s" % exc})
+                return
+            _answers.nudge()
+            self._json(200, {"ok": True, "status": q["status"]})
         elif path.endswith("/api/chats/compact"):
             self._compact()
         elif path.endswith(("/api/settings", "/api/chats/open", "/api/chats/rename")):
@@ -2996,6 +3029,7 @@ def main():
           % (port, "whisper" if whisper_available() else "browser fallback"), flush=True)
     # 127.0.0.1 only. Tailscale proxies to it; it is never itself on the tailnet.
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    _answers.start()          # picks up any answer a shutdown left unfinished
     try:
         server.serve_forever()
     except KeyboardInterrupt:

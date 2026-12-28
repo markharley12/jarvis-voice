@@ -69,6 +69,7 @@ that ran without a question is in the turn log as `auto-allow`.
 | ---- | ----- | ----- |
 | Server | `server/voice_agent_server.py` | Python 3, standard library only. Serves the API, the web page, and runs `claude -p` per turn |
 | Wake word worker | `server/wake_word_worker.py` | [openWakeWord](https://github.com/dscripka/openWakeWord) in its own venv, run by the server |
+| Phone questions | `server/phone-question.py`, `phone_questions.py`, `phone_answers.py` | The command, the store, and the sessions that act on answers |
 | Setup | `server/setup.sh`, `server/voice-agent.service` | Builds whisper.cpp, installs a systemd user service, adds the `/voice` tailnet mount |
 | Android app | `android/` | Kotlin, no AndroidX, min Android 10 (API 29) |
 | App core logic | `android/app/src/main/java/app/jarvisvoice/core/` | Plain Kotlin, no Android code: tested on the JVM |
@@ -79,6 +80,79 @@ that ran without a question is in the turn log as `auto-allow`.
 *foreground service* may listen with the phone in a pocket, and that is what
 the app is: the web page's wake-word loop, ported to Kotlin. The web page at
 `/voice` still works on screen.
+
+## Phone questions
+
+Sometimes Claude needs a fact that only you have, and not until later: did the
+roofer come, what did it cost? Any Claude Code session on the computer can
+save the question. It shows on your phone as a notification at the right time,
+you reply in the notification, and a new Claude session updates your notes and
+sends back a one-line confirmation or a follow-up question.
+
+```text
+a Claude session --> phone-question.py --> questions.json
+                                               |  fetched about every 15 minutes
+phone: its own copy, its own alarm --> notification --> your reply, kept on the phone
+                                               |  sent when the computer can be reached
+computer: claude -p with the question, context and answer --> edits, one commit --> confirmation
+```
+
+**The computer can be off** when the question is due and when you reply. The
+phone asks from its own copy and keeps your reply, with the time you wrote it,
+until the computer says it's saved. The one thing that needs both on is
+fetching a new question.
+
+```bash
+server/phone-question.py add --ask-at "2026-03-05 14:00" --question "Did the roofer fix the shed? What did it cost?" --context "Roofer due 5 March. Add a row to the table in shed.md and tick the item in tasks.md."
+```
+
+`list`, `show`, `edit`, `cancel` and `retry` are the other commands
+(`--help`). To have Claude use it by itself, say so in your working folder's
+`CLAUDE.md`, for example:
+
+> If you need a fact only I can give, and I can't give it now, save a phone
+> question with `~/git/jarvis-voice/server/phone-question.py` (see `--help`)
+> and tell me in one line. The session that gets my answer knows only the
+> context you write, so say what the answer is for and which files to update.
+
+**What the answering session may do.** Nobody is there to approve anything, so
+it gets file tools only, whatever the approval level: read, and edit inside the
+working folder except `VOICE_AGENT_ASK_DIRS`. No shell, web, connectors or
+sub-agents; anything else is refused and mentioned in the confirmation. The
+server then commits the files that session edited, one commit per answer. A
+file that already had uncommitted changes is left for you, and you're told.
+
+**If something fails**, your answer is kept in the file: a crash is tried three
+times, and if Claude Code needs signing in, the phone says so and the answer
+waits. Swiping a question away brings it back once, a day later.
+
+**Privacy.** Nothing goes through a push service. The phone gets the question
+and its time, never the context. The lock screen says only "Jarvis has a
+question" if the phone is set to hide sensitive notifications; otherwise it
+shows the question. Replying needs the phone unlocked. As in any Claude Code
+session, the question, context and answer go to Anthropic when it runs.
+
+Questions are kept in `questions.json` in the state folder, never in a repo,
+readable only by you. Finished ones are deleted after 30 days. The format:
+
+```json
+{"version": 1, "questions": [{
+  "id": "q-1a2b3c4d", "status": "waiting", "round": 1,
+  "question": "Did the roofer fix the shed? What did it cost?",
+  "asking": "Did the roofer fix the shed? What did it cost?",
+  "context": "Roofer due 5 March. Add a row to the table in shed.md and tick the item in tasks.md.",
+  "ask_at": "2026-03-05T14:00:00+00:00",
+  "asked_by": "01234567-89ab-cdef-0123-456789abcdef",
+  "created_at": "2026-03-02T19:20:00+00:00", "updated_at": "2026-03-02T19:20:00+00:00",
+  "answer_session": null, "message": null,
+  "rounds": []
+}]}
+```
+
+`status` is `waiting`, `working`, `done`, `failed` or `cancelled`. Each reply
+adds a round: the question as asked, the answer, when it was written and
+received, the files edited and the commit. `asking` is the current question,
+which differs from `question` after a follow-up.
 
 ## Setting up the server
 
@@ -118,6 +192,7 @@ All optional, set in the environment (the service template sets the first two).
 | `VOICE_AGENT_WHISPER_SRC`, `VOICE_AGENT_WHISPER_MODEL` | `~/.local/src/whisper.cpp`, `~/.local/share/whisper/ggml-base.en.bin` | Speech-to-text. A CUDA build in `build-cuda/` is used first if present |
 | `VOICE_AGENT_WAKE_PYTHON` | `~/.venvs/wakeword/bin/python3` | The wake-word venv |
 | `VOICE_AGENT_STATE_DIR` | `~/.claude/voice-agent` | Chats, settings and the turn log |
+| `VOICE_AGENT_ANSWER_COMMIT` | `1` | `0` leaves the edits from phone answers uncommitted |
 | `WAKE_THRESHOLD` | `0.5` | openWakeWord score that counts as "Hey Jarvis" |
 
 Without whisper.cpp, the web page falls back to the phone browser's own speech
@@ -145,6 +220,11 @@ echo "sdk.dir=$HOME/Android/Sdk" > local.properties
 4. **Start.** A notification shows the status, with **Talk** and **Stop**.
    Say "Hey Jarvis", wait for the beep, and talk; it sends when you stop.
 
+For [phone questions](#phone-questions) to arrive on time, open Settings →
+Battery use in the app, then set Battery to **Unrestricted** and turn off
+**Pause app activity if unused**. Otherwise Android delays the checks, and
+after a few months without use stops them.
+
 Beeps: high = listening; lower = sent; buzz = nothing heard or an error; a
 long tone = Claude is asking a yes/no question, repeated every 20 s until you
 answer. After a reply the mic reopens by itself for a couple of seconds
@@ -168,6 +248,8 @@ Inside the app:
   (road noise defeated a loudness rule: it cut off 7 of 20 messages in a car).
 - `android/JarvisService.kt`: the foreground service that holds the mic. It
   also notices when Android silences the mic, and restarts it.
+- `core/QuestionBook.kt` and `android/PhoneQuestions.kt`: phone questions. The
+  phone's own copy, and the job, alarm and notifications around it.
 - `android/Call.kt`: Jarvis as a Telecom self-managed call.
 
 ## Tests
@@ -190,6 +272,10 @@ python3 tools/ui_smoke.py                    # the real app on a phone or emulat
 ```
 
 ```bash
+python3 tools/question_smoke.py              # phone questions on the emulator: computer off, phone restarted, computer back
+```
+
+```bash
 python3 tools/screenshots.py                 # the README's screenshots, from the emulator with a scripted chat
 ```
 
@@ -204,6 +290,8 @@ The browser scenarios need Node, Google Chrome and `playwright-core`
   room's noise floor to it while waiting for "Hey Jarvis".
 - One chat is active at a time, and only sessions started in the working
   folder can be continued (others are read-only).
+- A phone question saved just before the computer goes off reaches the phone
+  only when both are next on.
 - English only (the whisper model and the yes/no classifier).
 - Each turn is a fresh `claude -p --resume`, so a long chat re-reads all of
   its context every message; the app shows how big it has grown and offers
