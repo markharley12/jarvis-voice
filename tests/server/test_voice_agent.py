@@ -324,9 +324,9 @@ def test_command_levels():
     cases = {
         2: ["cat notes.md", "head -n 20 Routine/Budget.md", "tail -5 log.txt", "grep -rn holiday .",
             "ls -la ~/Documents", "wc -l *.md", "grep -n foo a.md | head -5", "ls x 2>/dev/null",
-            "cd /home/mark/Documents/Mark && cat TODO.md", "sed -n '10,40p' notes.md", "tail -n 5 f 2>&1",
+            "cd /home/sam/notes && cat TODO.md", "sed -n '10,40p' notes.md", "tail -n 5 f 2>&1",
             "grep 'a|b' file", "cat a.md; wc -l a.md"],
-        3: ["git status", "git -C /home/mark/Documents/Mark log --oneline -5", "git diff HEAD~1",
+        3: ["git status", "git -C /home/sam/notes log --oneline -5", "git diff HEAD~1",
             "git branch -a", "git remote -v", "git stash list", "date", "find . -name '*.md'",
             "du -sh Data", "systemctl --user status voice-agent", "journalctl --user -u voice-agent -n 50",
             "sort names.txt | head", "grep -c x f | sort -n", "jq .model state.json", "echo hello"],
