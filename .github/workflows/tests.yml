@@ -1,0 +1,37 @@
+# What can be tested without a microphone, a voice or a phone. The wake word, the
+# browser page and the app on an emulator are tested on a real computer: see
+# Tests in the README. Claude, claude.ai and GitHub are faked, so no keys here.
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the sandbox the builder uses
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap
+          # Ubuntu 24.04 stops programs making their own sandboxes unless told otherwise.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: python3 tests/server/test_voice_agent.py --no-audio
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: ./gradlew --no-daemon testDebugUnitTest
+        working-directory: android

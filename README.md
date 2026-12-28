@@ -461,6 +461,7 @@ Inside the app:
 ```bash
 ~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py          # server: logic, HTTP, wake word, headless browser
 ~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py --fast   # skip the browser scenarios
+python3 tests/server/test_voice_agent.py --no-audio                     # what runs with no piper, wake word or Chrome
 ```
 
 ```bash
@@ -483,6 +484,8 @@ python3 tools/question_smoke.py              # phone questions on the emulator: 
 ```bash
 python3 tools/screenshots.py                 # the README's screenshots, from the emulator with a scripted chat
 ```
+
+GitHub runs the `--no-audio` tests and the app's unit tests on every pull request.
 
 Claude is always faked in tests (`tests/server/fake_claude.py`), so no test
 runs a real turn or costs anything. claude.ai and GitHub are faked for cloud

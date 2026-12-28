@@ -4,6 +4,7 @@
     ~/.venvs/wakeword/bin/python3 tests/server/test_voice_agent.py
     ... test_voice_agent.py --fast          # skip the headless-browser scenarios
     ... test_voice_agent.py -k wake         # only tests whose name contains "wake"
+    ... test_voice_agent.py --no-audio      # no piper, wake-word venv or Chrome here: skip what needs them
 
 Why this exists (24 Sep 2026): several fixes that day each worked, and each
 was found by a phone test that happened after it had shipped. Every test
@@ -51,6 +52,10 @@ WORKER = os.path.join(SCRIPTS, "wake_word_worker.py")
 os.environ["VOICE_AGENT_WORKDIR"] = tempfile.mkdtemp(prefix="voice-test-work-")
 os.environ["VOICE_AGENT_ASK_DIRS"] = "Scripts,.claude"
 os.environ["VOICE_AGENT_USER"] = "Sam"
+# On a computer with no voice (GitHub's, or a cloud agent's) a buzz stands in for piper's speech.
+NO_AUDIO = "--no-audio" in sys.argv
+if NO_AUDIO:
+    os.environ["VOICE_AGENT_PIPER"] = os.path.join(HERE, "fake_piper.py")
 SCENARIO = os.path.join(HERE, "browser_scenario.cjs")
 FAKE_CLAUDE = os.path.join(HERE, "fake_claude.py")
 HOME = os.path.expanduser("~")
@@ -554,7 +559,14 @@ def test_http_guards(srv):
     code, _ = srv.post("/voice/api/wake", b"\0" * (vas.MAX_WAKE_BYTES + 2), {"Content-Type": "audio/l16"})
     assert code == 413, code
     state = srv.get("/voice/api/state")
-    assert state["wake"] is True and state["busy"] is False
+    assert state["wake"] is (not NO_AUDIO) and state["busy"] is False
+
+
+def test_next_message_right_after_a_reply(srv):
+    """A message sent the moment the last reply ended was sometimes refused with
+    "still working on the last one" (28 Dec 2026): the turn was still being closed."""
+    for _ in range(60):
+        text_turn(srv, "Which chat is this?")
 
 
 def test_wake_endpoint_hits_once(srv):
@@ -1604,6 +1616,8 @@ def main():
     pick = args[args.index("-k") + 1] if "-k" in args else ""
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
     tests = [(n, f) for n, f in tests if pick in n and not (fast and n.startswith("test_browser"))]
+    if NO_AUDIO:
+        tests = [(n, f) for n, f in tests if not n.startswith(("test_browser", "test_wake", "test_worker"))]
     srv = None
     passed, failed = 0, []
     t_all = time.time()
