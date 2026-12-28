@@ -1393,6 +1393,12 @@ def withdraw(b):
 
 def recover():
     """After a restart: what was being built was cut off."""
+    # Cut off between asking and noting which build it was about: the build is about to be
+    # asked about again, and an answer to this one would go nowhere (28 Dec 2026, in a test).
+    ours = {b.get("question") for b in everything()}
+    for q in questions.load():
+        if q.get("handler") == "builder" and q["status"] == "waiting" and q["id"] not in ours:
+            withdraw({"question": q["id"]})
     for b in everything():
         if b["stage"] == "new":            # cut off between noting it and asking
             with state() as builds:

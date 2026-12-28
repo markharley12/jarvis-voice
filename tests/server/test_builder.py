@@ -389,6 +389,23 @@ def test_builder_computer_goes_off():
         box.until(lambda: os.listdir(box.path("builds")) == [])
 
 
+def test_builder_forgets_a_question_it_lost_track_of():
+    """The computer went off just after asking, before the build knew of the question:
+    "drop it" to that one was answered "OK." and nothing was dropped (28 Dec 2026)."""
+    box = Box()
+    try:
+        lost = box.store.add('"New page" is ready to try.', "x", handler="builder")
+        other = box.store.add("Did the roofer come?", "x")
+        box.feature("write page.html x")
+        box.start()
+        box.asked("Shall I build it?")
+        assert [box.store.get(q["id"])["status"] for q in (lost, other)] == ["cancelled", "waiting"]
+    finally:
+        box.stop()
+        box.outside.close()
+        shutil.rmtree(box.state, ignore_errors=True)
+
+
 def test_builder_going_live_goes_wrong():
     """Its commands fail: the old version is put back. Unsaved changes in the folder: it waits."""
     with builder("write page.html DIES") as box:
