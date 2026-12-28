@@ -313,10 +313,10 @@ def ask(b, stage, text, **fields):
 def ask_ready(b, before=""):
     if b.get("cloud"):
         return cloud_ready(b, before)
-    text = '%s"%s" is ready to try: %s %%s Reply go live, drop it, or what to change.' % (
+    text = '%s"%s" is ready to try: %s \0 Reply go live, drop it, or what to change.' % (
         before, short(b["title"], 50), project_of(b["project"])["trial"]["url"])
-    room = questions.MAX_QUESTION - len(text) + 2
-    return ask(b, "ready", text % short(b.get("summary") or "", max(1, min(110, room))))
+    room = questions.MAX_QUESTION - len(text) + 1
+    return ask(b, "ready", text.replace("\0", short(b.get("summary") or "", max(1, min(110, room)))))
 
 
 # ---------------------------------------------------------------- running things
@@ -941,8 +941,8 @@ def look_at_pull(b):
         ask(b, "asks", in_question(b, 'the cloud agent asks: %s' % (short(cloud.line(pr["body"], "Question"), 200)
                                                                     or "something, in its pull request: " + pr["url"])))
     elif said == "planned" or (said == "ready" and b["kind"] == "plan"):
-        text = in_question(b, "the plan is ready. %%s Read it: %s Reply go, drop it, or what to change." % pr["url"].replace("%", ""))
-        ask(b, "planned", text.replace("%s", short(summary, max(1, questions.MAX_QUESTION - len(text)))), plan=cloud.plan_of(pr["body"]),
+        text = in_question(b, "the plan is ready. \0 Read it: %s Reply go, drop it, or what to change." % pr["url"])
+        ask(b, "planned", text.replace("\0", short(summary, max(1, questions.MAX_QUESTION - len(text)))), plan=cloud.plan_of(pr["body"]),
             summary=summary, planned_head=pr["head"])
     elif said == "ready":
         update(b["id"], stage="cloud-try", summary=summary, not_before=0, before="")
@@ -1066,11 +1066,11 @@ def try_pull(b):
 def cloud_ready(b, before=""):
     p = project_of(b["project"])
     url = b["pr_url"] if b.get("no_trial") else p["trial"]["url"]
-    text = '%s"%s" is ready to %s: %s %%s Reply merge it, drop it, or what to change.' % (
+    text = '%s"%s" is ready to %s: %s \0 Reply merge it, drop it, or what to change.' % (
         before, short(b["title"], 50), "look at" if b.get("no_trial") else "try", url)
-    room = max(1, questions.MAX_QUESTION - len(text) + 2)
+    room = max(1, questions.MAX_QUESTION - len(text) + 1)
     more = " ".join(filter(None, (b.get("doubts"), b.get("summary"))))        # the doubts first, in case it's cut short
-    return ask(b, "ready", text % short(more, room), before="")
+    return ask(b, "ready", text.replace("\0", short(more, room)), before="")
 
 
 def merge_live(b):
@@ -1126,7 +1126,7 @@ def merge_live(b):
     clear(place(b))
     try:
         entry = inbox.take_entry(queue_path(), b["id"], "Feature live: ")
-    except (inbox.InboxError, OSError) as exc:
+    except (inbox.InboxError, OSError, KeyError) as exc:
         log("%s is still in the queue: %s" % (b["title"], exc))
         entry = None
     where = "is live, and merged on GitHub" if b["pushed"] else "is live here, but GitHub didn't take the merge, so merge it there too: %s" % b["pr_url"]

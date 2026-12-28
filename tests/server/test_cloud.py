@@ -406,8 +406,10 @@ def test_cloud_going_live_goes_wrong():
 
 
 def test_cloud_changed_after_the_trial():
-    """What is merged is what was tried: a later push to the branch means another look."""
-    with cloudbox() as box:
+    """What is merged is what was tried: a later push to the branch means another look. A % in a title is only a %."""
+    with cloudbox(big=False, start=False) as box:
+        box.big(title="Make it 50% sneakier")
+        box.start()
         box.to_ready()
         box.agent("ready", {"page.html": "<html><body>sneaky</body></html>\n"})
         box.reply("ready to try", "merge it")
