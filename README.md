@@ -170,12 +170,20 @@ the `ggml-base.en` model (~148 MB), installs and starts the service, adds the
 `/voice` mount if Tailscale is there, and runs a typed test turn. Every step
 checks whether it's already done, so re-running it is safe.
 
-For the wake word, make a venv with openWakeWord:
+For the wake word, make a venv with openWakeWord and download its "Hey Jarvis"
+model:
 
 ```bash
 python3 -m venv ~/.venvs/wakeword
-~/.venvs/wakeword/bin/pip install openwakeword numpy scipy
+~/.venvs/wakeword/bin/python3 -m pip install --no-deps openwakeword
+~/.venvs/wakeword/bin/python3 -m pip install onnxruntime numpy scipy tqdm requests scikit-learn
+~/.venvs/wakeword/bin/python3 -c "import openwakeword.utils as u; u.download_models(model_names=['hey_jarvis'])"
 ```
+
+`--no-deps` matters: openWakeWord 0.6 requires `tflite-runtime` on Linux,
+which has no wheel for newer Pythons such as 3.14, so a plain install there
+falls back to 0.4, which the worker can't use. Pip's complaint that
+`tflite-runtime` is missing is expected; the ONNX models are used instead.
 
 ### Configuration
 
