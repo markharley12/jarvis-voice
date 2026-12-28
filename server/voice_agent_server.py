@@ -45,6 +45,7 @@ Configuration (environment):
 
 Normal use: the systemd user unit voice-agent.service.
 """
+import html
 import json
 import os
 import queue
@@ -60,6 +61,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+import cloud
 import inbox
 import phone_answers
 import phone_questions
@@ -228,6 +230,28 @@ chat, compact this chat, check my inbox, list my chats, switch to a chat, use a 
 effort, set approvals, usage, and "voice commands" for the list. If asked what can be said, \
 suggest saying "voice commands".
 The working folder's CLAUDE.md rules still apply.""".format(who=USER_CAP, whom=USER)
+
+# Added when a project is set up for cloud agents (cloud.py), 28 Dec 2026.
+CLOUD_PROMPT = """
+- Large changes to {whom}'s software projects can go to a cloud agent, which works on its own branch, \
+opens a pull request with a plan, and builds it once {whom} approves. When {whom} asks for one, run \
+"{command} repos" to see the repos; those marked "set up as" can have an agent. Pick the one that fits, and ask \
+which if two could. Settle anything unclear about the feature in a question or two. Then run exactly this, with \
+nothing before or after it:
+{command} start --repo NAME --title "a few words" --text "what to build and why"
+Jarvis reads the title and text out and asks yes or no itself, so don't ask first. Keep them under 700 characters \
+together, in plain words on one line, without quotes, backslashes, backticks or dollar signs inside. The work is public: \
+leave out everything private, above all anything from the notes that isn't about the feature. For how an agent is \
+getting on, run "{command} list"."""
+
+
+def voice_prompt():
+    try:
+        ready = cloud.projects()
+    except (inbox.InboxError, OSError):
+        ready = {}
+    return VOICE_PROMPT + (CLOUD_PROMPT.format(whom=USER, command=cloud.COMMAND) if ready else "")
+
 
 # A conversation keeps the system prompt recorded on its first request, even
 # when resumed with different --append-system-prompt text (Claude Code
@@ -660,10 +684,22 @@ def classify(heard):
             "no")
 
 
+def cloud_request(inp):
+    """What a shell command asks a cloud agent to do, if it is that and the repo is set up; else None."""
+    r = cloud.request(inp.get("command"))
+    try:
+        return r if r and cloud.named(r["repo"]) else None
+    except (inbox.InboxError, OSError):
+        return None
+
+
 def describe_request(req):
     """The spoken question and the on-screen detail for a permission request."""
     tool = req.get("tool_name") or "a tool"
     inp = req.get("input") or {}
+    if tool == "Bash" and cloud_request(inp):
+        # Its own words, not Claude's description of them: this yes starts work that others can see.
+        return cloud.spoken(cloud_request(inp)), "\n".join(cloud_request(inp).values())
     if tool == "Bash":
         action = inp.get("description") or req.get("description") or "run a command"
         detail = inp.get("command", "")
@@ -757,6 +793,8 @@ def read_only_git(args):
 def segment_level(words):
     """The lowest approval level at which one simple command runs unasked: 2, 3 or 4."""
     cmd, args = words[0], words[1:]
+    if cloud.reading(words):
+        return 2                          # `cloud-agent.py repos` and `list` only look
     if cmd == "cd":
         return 2 if len(args) <= 1 else 4
     if cmd in LOOK_COMMANDS:
@@ -818,8 +856,8 @@ def auto_decision(req, level):
     if tool == "Bash" and refused(inp.get("command")):
         return {"behavior": "deny", "message": "Refused: sudo, git push and recursive rm never run from "
                                                "Jarvis, at any approval level. Don't try another way round."}
-    if level <= 1:
-        return None
+    if level <= 1 or (tool == "Bash" and cloud_request(inp)):
+        return None                       # a cloud agent needs a spoken yes even at level 4
     if tool == "Bash":
         allow = command_level(inp.get("command")) <= level
     elif tool in ("WebFetch", "WebSearch"):
@@ -871,7 +909,10 @@ def ask_permission(req, speaker, chunker, emit, confirms):
                     "message": "No answer from " + USER + " within %d seconds, so this did not run. "
                                "Ask again if it still matters." % CONFIRM_TIMEOUT}
     if response["behavior"] == "allow":
-        response = {"behavior": "allow", "updatedInput": req.get("input") or {}}
+        inp = req.get("input") or {}
+        if req.get("tool_name") == "Bash" and cloud_request(inp):
+            inp = dict(inp, command=cloud.approve(cloud_request(inp)))
+        response = {"behavior": "allow", "updatedInput": inp}
     verdict = "yes" if response["behavior"] == "allow" else "no"
     if response.get("message", "").startswith(USER_CAP + " didn't answer"):
         verdict = "other"
@@ -910,7 +951,7 @@ def turn_command(state):
            "--allowedTools", *ALLOWED_TOOLS,
            "--disallowedTools", *DISALLOWED_TOOLS,
            "--settings", json.dumps(settings),
-           "--append-system-prompt", VOICE_PROMPT]
+           "--append-system-prompt", voice_prompt()]
     # Always a model: without one a resumed chat keeps whatever it last ran on.
     desk_model, _ = desk_defaults()
     cmd += ["--model", state.get("model") or desk_model or "default"]
@@ -1540,6 +1581,8 @@ _COMMANDS = [
                  r"(?P<p1>ask (?:me )?(?:for|about|before) everything)|(?P<p2>(?:standard|normal|default) approval(?:s|'s)?)|"
                  r"(?P<p3>(?:only )?ask (?:me )?(?:before|about|for) changes)|(?P<p4>ask (?:me )?nothing)"),
     ("inbox", r"check (?:my |the |your )?(?:jarvis )?inbox|(?:is there )?anything (?:new )?in (?:my |the )?(?:jarvis )?inbox"),
+    ("agents", r"(?:how are|how's|how is|what are|what's) (?:my |the |your )?(?:cloud )?(?:agents?|builds?)(?: doing| getting on| going| up to)?|"
+               r"what(?:'s| is) (?:being built|waiting(?: for me)?)"),
     ("usage", r"usage|(?:what(?:'s| is) )?(?:my|the) usage|how much (?:have i|did i) (?:used|use|spent|spend)(?: today| this week)?|"
               r"how much (?:has|is) (?:this|it) cost(?:ing)?(?: me)?"),
     ("status", r"(?:what|which) chat (?:is this|am i (?:in|on))|(?:what|which) model (?:is this|are you(?: using| on)?|am i (?:using|on))|"
@@ -1560,7 +1603,7 @@ HELP_TEXT = ("Here's what you can say, on its own. New chat. Compact this chat. 
              "Switch to the, then a word from its name, chat. Or go back to the last chat. "
              "Use Sonnet, Opus, Fable, Haiku, or the default model. Set effort to low, medium, high or max. "
              "Set approvals to one, two, three or four: one asks before everything, four asks nothing. "
-             "Check my inbox, for notes saved from Claude chats. How much have I used. Which chat is this. And voice commands, for this list again. "
+             "Check my inbox, for notes saved from Claude chats. How are my agents, for what's being built. How much have I used. Which chat is this. And voice commands, for this list again. "
              "When I ask a question, say yes or no. Anything else goes to Claude, "
              "and the hang-up button ends me.")
 
@@ -1631,7 +1674,8 @@ _NEAR_FRAMES = [
 _NEAR_PHRASES = [("help", "voice commands"), ("help", "what can i say"), ("new", "new chat"),
                  ("new", "start a new chat"), ("compact", "compact this chat"), ("compact", "compact the chat"),
                  ("chats", "list my chats"), ("previous", "go back to the last chat"),
-                 ("usage", "how much have i used"), ("status", "which chat is this"), ("inbox", "check my inbox")]
+                 ("usage", "how much have i used"), ("status", "which chat is this"), ("inbox", "check my inbox"),
+                 ("agents", "how are my agents"), ("agents", "how are my agents getting on")]
 
 
 def _nearest(word, choices, aliases, cutoff):
@@ -1788,6 +1832,11 @@ def run_command(command, emit):
                 speaker.say(" ".join(news + trouble) or "Nothing new. A note saved in the last few minutes may not show yet.")
             except (inbox.InboxError, OSError) as exc:
                 speaker.say("I couldn't check it: %s." % str(exc).rstrip("."))
+        elif name == "agents":
+            try:
+                speaker.say(waiting.spoken())
+            except (inbox.InboxError, phone_questions.QuestionError, OSError) as exc:
+                speaker.say("I couldn't look: %s." % str(exc).rstrip("."))
         elif name == "usage":
             u = usage_summary()
             bits = ["Today, %d messages, about %s." % (u["today"]["turns"], _spoken_money(u["today"]["cost"])),
@@ -1826,6 +1875,14 @@ _answers = phone_answers.Worker(
     lambda entry: log_turn(entry))
 
 
+CLOUD_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What the agent gets</title><style>body{background:#0b0f14;color:#dbe4ee;font:16px/1.5 system-ui,sans-serif;margin:0 auto;
+max-width:44rem;padding:20px}h1{font-size:20px;margin:0 0 4px}p{color:#8fa3b8;margin:0 0 16px}pre{white-space:pre-wrap;
+overflow-wrap:anywhere;background:#131a22;border:1px solid #223041;border-radius:12px;padding:14px;font:14px/1.5 ui-monospace,monospace}</style>
+<h1>%s</h1><p>For %s. This is the exact text the cloud agent is started with, besides its standing instructions.
+Answer yes or no in Jarvis.</p><pre>%s</pre>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1842,6 +1899,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def _address(self):
+        """This server as the phone reaches it, for links; None if the request doesn't say."""
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host):
+            return None
+        return "%s://%s/voice" % ("https" if self.headers.get("X-Forwarded-Proto") == "https" else "http", host)
 
     def _json(self, code, obj):
         self._send(code, json.dumps(obj))
@@ -1901,7 +1965,7 @@ class Handler(BaseHTTPRequestHandler):
                 except phone_questions.QuestionError as exc:
                     self._json(exc.code, {"error": str(exc)})
             elif path.endswith("/api/waiting"):
-                self._json(200, waiting.view())
+                self._json(200, waiting.view(self._address()))
             elif path.endswith("/api/usage/plan"):
                 try:
                     self._json(200, plan_usage())
@@ -1909,6 +1973,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(502, {"error": "%s: %s" % (type(exc).__name__, exc)})
             else:
                 self._json(200, usage_summary())
+        elif path.endswith("/cloud"):
+            # Opened in the phone's browser from the Waiting screen, so it can't send the
+            # header; the key, which only that screen is given, stands in for it.
+            found = waiting.agent_text(query.get("id"), query.get("key"))
+            if found:
+                self._send(200, CLOUD_PAGE % tuple(html.escape(w) for w in found), "text/html; charset=utf-8")
+            else:
+                self._send(404, "Not there any more.", "text/plain; charset=utf-8")
         elif "/audio/" in path:
             name = path.rsplit("/", 1)[-1]
             if not re.fullmatch(r"\d+\.wav", name):

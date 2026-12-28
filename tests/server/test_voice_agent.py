@@ -1592,7 +1592,9 @@ def test_inbox_file_never_overwritten_when_broken():
 
 # ---------------------------------------------------------------- the builder
 import test_builder                         # noqa: E402
-globals().update({n: f for n, f in vars(test_builder).items() if n.startswith("test_")})
+import test_cloud                           # noqa: E402
+for _module in (test_builder, test_cloud):
+    globals().update({n: f for n, f in vars(_module).items() if n.startswith("test_") and callable(f)})
 
 
 # ---------------------------------------------------------------- runner

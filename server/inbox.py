@@ -56,6 +56,7 @@ CONFIG_FILE = os.environ.get("JARVIS_INBOX_CONFIG") or os.path.join(HOME, ".conf
 BUILDER_FILE = os.environ.get("JARVIS_BUILDER_CONFIG") or os.path.join(HOME, ".config", "jarvis", "builder.json")
 CLAUDE = os.environ.get("VOICE_AGENT_CLAUDE") or os.path.join(HOME, ".local", "bin", "claude")
 
+NO_REPO = "project-not-given"     # the queue's heading for features whose note didn't say
 KINDS = ("course", "feature", "idea", "task", "reminder", "unsure")
 HINTS = {"make a course": "course", "new feature": "feature", "idea": "idea", "task": "task", "just a reminder": "reminder"}
 MODEL = "haiku"
@@ -153,6 +154,15 @@ def buildable():
         return {}
     except (ValueError, KeyError, TypeError):
         raise InboxError("%s isn't valid (see builder.py)" % BUILDER_FILE)
+
+
+def asked_by_builder(repo, size):
+    """Whether builder.py asks what to do with a queued feature: build a small one here, or start a cloud agent on a large one."""
+    p = buildable().get(repo) or {}
+    if size == "small":
+        return bool(p.get("checks") and p.get("trial"))
+    clouds = [q for q in buildable().values() if q.get("cloud")]
+    return bool(p.get("cloud")) or (repo == NO_REPO and bool(clouds))
 
 
 def load():
@@ -419,7 +429,7 @@ def queue_feature(path, file_id, note):
     Returns the project and the size, or None if it was there already."""
     old = read_queue(path)
     # "Rabbit Hole" and "rabbit-hole" are one project.
-    repo = re.sub(r"[^a-z0-9]+", "-", label(note["text"], "Repo").lower()).strip("-") or "project-not-given"
+    repo = re.sub(r"[^a-z0-9]+", "-", label(note["text"], "Repo").lower()).strip("-") or NO_REPO
     mark = "<!-- note %s -->" % file_id
     size, replaced = None, ""
     if mark not in old:                    # there already if a run was cut off before saving its state
@@ -446,8 +456,8 @@ def tell_about_feature(path, note, repo, size):
     session can only edit notes, and gets none of the note's own words."""
     title = " ".join(note["title"].split())
     title = title if len(title) <= 100 else title[:99] + "…"
-    if size == "small" and repo in buildable():
-        return                             # builder.py asks whether to build it
+    if asked_by_builder(repo, size):
+        return
     ending = "a large job, so one for a Claude project. Right, or is it small?" if size == "large" \
         else "a small job. Right, or is it large?"
     questions.add('"%s" is queued for %s. It looks like %s' % (title, repo[:60], ending),

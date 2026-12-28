@@ -109,6 +109,11 @@ def inbox():
         bad = "EVIL" in prompt.split("<change>")[1]
         out(dict(end, structured_output={"ok": not bad, "problems": "It is evil." if bad else "", "summary": "A new page."}))
         return
+    if "choice" in schema and "<feature>" in prompt:       # which project it is for: one it names, or it can't say
+        said = prompt.split("<feature>")[1]
+        named = [c for c in schema["choice"]["enum"] if c in said]
+        out(dict(end, structured_output={"choice": (named or ["unclear"])[0]}))
+        return
     if "choice" in schema:                 # what a phone reply means: a choice named in it, or "make" for a change
         said = prompt.split("<reply>")[1].split("</reply>")[0]
         named = [c for c in schema["choice"]["enum"] if c.replace("_", " ") in said]

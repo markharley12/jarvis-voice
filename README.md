@@ -39,6 +39,7 @@ was found, and nearly every test replays one of those failures.
 | Edit files under `.claude/` (or other `VOICE_AGENT_ASK_DIRS`) | Asked out loud, yes or no |
 | Any shell command, web fetch or web search | Asked out loud, yes or no. Only a short, clear "yes" approves |
 | `sudo`, `git push`, `rm -r` / `rm -rf` | Refused, whatever is said |
+| Start a [cloud agent](#large-features-cloud-agents) | Always asked, at every level, with the whole request read out |
 | Sub-agents, scheduling, notebooks and similar | Removed from voice sessions |
 
 Every question is spoken using the tool's own description ("check which files
@@ -71,6 +72,7 @@ that ran without a question is in the turn log as `auto-allow`.
 | Wake word worker | `server/wake_word_worker.py` | [openWakeWord](https://github.com/dscripka/openWakeWord) in its own venv, run by the server |
 | Phone questions | `server/phone-question.py`, `phone_questions.py`, `phone_answers.py` | The command, the store, and the sessions that act on answers |
 | Builder | `server/builder.py`, `jarvis-builder.service` | Builds small features from the queue, after a yes on the phone |
+| Cloud agents | `server/cloud-agent.py`, `cloud.py`, and part of `builder.py` | Hands large features to Claude in the cloud, which opens a pull request |
 | Inbox | `server/inbox.py`, `jarvis-inbox.service`, `jarvis-inbox.timer` | Picks up notes saved from Claude chats and hands them to other apps |
 | Setup | `server/setup.sh`, `server/voice-agent.service` | Builds whisper.cpp, installs a systemd user service, adds the `/voice` tailnet mount |
 | Android app | `android/` | Kotlin, no AndroidX, min Android 10 (API 29) |
@@ -183,7 +185,8 @@ with a `Repo:` line naming the project. With `feature_queue` in the settings, it
 is added to that Markdown file, under the project's heading, for you or a later
 Claude session to pick up. Jarvis judges it small or large (or takes the note's
 `Size:` line), and a [phone question](#phone-questions) tells you and lets you
-correct that. Nothing is built unless you set up [the builder](#building-small-features).
+correct that. Nothing is built unless you set up [the builder](#building-small-features) or
+[cloud agents](#large-features-cloud-agents).
 A note with a `Replaces:` line, the heading of an entry already there, takes
 that entry's place. In a git repo the addition is
 committed, unless the file had uncommitted changes. Put the file in your
@@ -237,6 +240,79 @@ at the top of `builder.py`. `server/setup.sh builder` installs the service, and
 `builder.py list` shows how far each feature got. A build stops after an hour.
 If the computer goes off, it carries on when it is next on, and asks after the
 second time.
+
+### Large features: cloud agents
+
+Optional. A large change can go to a Claude agent in the cloud. It works on its
+own branch, opens a pull request with a plan, and builds it once you approve.
+You try the result on your computer, and it goes into `main` when you say so.
+The agent carries on with your computer off; starting one, trying the result and
+merging need it on.
+
+```text
+"add a dark mode to my app" --> which repo? --> yes, once --> cloud agent
+    --> draft pull request with a plan --> "go", or what to change --> built, checks run
+    --> tried on your computer, in the builder's sandbox --> "merge it" --> main, and live --> "undo it"
+```
+
+Ask in either of two ways:
+
+- **By voice**: "I'd like a dark mode in my app." Claude looks at your repos,
+  asks which one if two could fit, and Jarvis reads the whole request out before
+  you say yes or no. In a chat begun before you set this up, say "new chat" first.
+- **From a saved note**: a large feature in the queue gets a phone question.
+  Tap it under **Waiting** to read the exact text the agent would get. An email
+  address, a home folder or an address on your own network in it is pointed out;
+  a key stops it.
+
+A repo that isn't set up keeps its feature in the queue. After that you hear from it
+by phone question: the plan, a question the agent can't settle, "ready to try",
+or that it has gone quiet. **Waiting** shows how far it is, and a tap opens the
+running session, the pull request or the trial. "How are my agents?" reads it out.
+
+**Setting up a repo** takes about five minutes, once each, on the computer:
+
+```bash
+server/cloud-agent.py setup my-app --folder ~/git/my-app
+```
+
+It says what to do on claude.ai, where you make a [cloud scheduled
+task](https://code.claude.com/docs/en/routines) with an API trigger and no
+schedule, then asks for the task's address and key and checks what it can without
+starting an agent. `--folder` is only for a project not yet in `builder.json`. The
+[builder](#building-small-features)'s service has to be running. With `checks` and
+`trial` in the project's settings the result is tried on your computer; without
+them you look at the pull request on GitHub instead.
+
+**What keeps it in bounds**
+
+- Nothing starts without a yes to that request. Claude can't say it for you: a
+  start that wasn't read out and agreed to turns into a phone question.
+- The agent gets the repo as it is on GitHub, the feature, and what you said about
+  it. It gets nothing else from your computer. Take every connector off the task when
+  you make it. **In a public repo, the plan and the work are public from the start.**
+- The key can start that one task and nothing else.
+- What you tried is what is merged: if the branch moves afterwards, you try it again.
+  Your checks run here first, and a second Claude reads the change and tells you its doubts.
+- "Merge it" puts it live here first, and pushes to GitHub's `main` only if that
+  works. "Undo it" pushes one commit that reverses it. Those are the only two
+  pushes, and neither is ever forced. Commits on your computer that you never pushed
+  stay unpushed.
+- Merge commits use your GitHub no-reply address, not your git settings' one.
+
+**Limits**
+
+- Anthropic calls the way of starting an agent experimental, so it may change. All
+  that depends on it is in `fire()` in `cloud.py`.
+- A running agent can't be sent a message, so every "go" or change starts a new run
+  that carries on from the pull request. If claude.ai's answer to a start is lost, Jarvis
+  asks you instead of starting a second one.
+- It uses your Claude plan's normal allowance.
+- "Merge it" needs git on the computer to be able to push without a password. Jarvis
+  can close the pull request of a feature you drop only if [`gh`](https://cli.github.com)
+  is signed in. Without `gh`, GitHub also allows only 60 looks an hour, enough for
+  two or three agents at once.
+- A project's `live` commands can't restart the builder itself.
 
 ### Seeing what's waiting
 
@@ -318,6 +394,7 @@ All optional, set in the environment (the service template sets the first two).
 | `VOICE_AGENT_ANSWER_COMMIT` | `1` | `0` leaves the edits from phone answers uncommitted |
 | `JARVIS_BUILDER_CONFIG` | `~/.config/jarvis/builder.json` | The [builder](#building-small-features) settings |
 | `JARVIS_BUILDS_DIR` | `~/.local/share/jarvis/builds` | Where it keeps its copies |
+| `JARVIS_GH` | `gh` | GitHub's command, if it's signed in, for [cloud agents](#large-features-cloud-agents) |
 | `JARVIS_INBOX_CONFIG` | `~/.config/jarvis/inbox.json` | The [inbox](#inbox) settings |
 | `WAKE_THRESHOLD` | `0.5` | openWakeWord score that counts as "Hey Jarvis" |
 
@@ -408,7 +485,8 @@ python3 tools/screenshots.py                 # the README's screenshots, from th
 ```
 
 Claude is always faked in tests (`tests/server/fake_claude.py`), so no test
-runs a real turn or costs anything. Test audio is spoken by piper and cached.
+runs a real turn or costs anything. claude.ai and GitHub are faked for cloud
+agents too (`tests/server/test_cloud.py`), so no test starts one. Test audio is spoken by piper and cached.
 The browser scenarios need Node, Google Chrome and `playwright-core`
 (found via `$PLAYWRIGHT_CORE` or a global npm install).
 

@@ -8,6 +8,7 @@ stages need no new app.
 import time
 
 import builder
+import cloud
 import inbox
 import phone_questions as questions
 
@@ -20,6 +21,16 @@ STAGES = {"new": "Waiting for your yes", "asked": "Waiting for your yes", "queue
 DOING = {"writing": "writing the code", "changing": "making your change", "fixing": "fixing a problem, go %d of " +
          str(builder.MAX_FIXES), "checking": "running the project's checks", "reviewing": "a second Claude is reading it through",
          "trial": "getting the trial copy ready"}
+CLOUD = {"new": "Waiting for your yes", "which": "Which project is it for?", "offered": "Waiting for your yes to a cloud agent",
+         "cloud-start": "A cloud agent is about to start", "planned": "The plan is ready to read", "asks": "The cloud agent has a question",
+         "quiet": "The cloud agent is taking a long time", "cloud-try": "Built. Next to be tried on the computer",
+         "trying": "Built. Getting it ready on the computer: ", "broken": "Built, but it can't go in yet",
+         "merged": "Merged on GitHub, not live here", "ready": "Ready to try", "live": "Live and merged. You can still undo it",
+         "left": "Not being worked on"}
+CLOUD_DOING = {"plan": "A cloud agent is planning it", "build": "A cloud agent is building it", "change": "A cloud agent is changing it"}
+# The app picks an icon by these, so it doesn't have to know a cloud agent's stages.
+LOOKS = {"which": "asked", "offered": "asked", "planned": "asked", "asks": "stuck", "quiet": "stuck", "broken": "stuck", "merged": "asked",
+         "cloud-start": "queued", "cloud-try": "queued", "cloud-working": "building", "trying": "building"}
 KEPT = {"idea": "Idea, kept in Drive", "task": "Task, kept in Drive", "reminder": "Reminder, kept in Drive"}
 
 
@@ -46,7 +57,40 @@ def progress(b):
     return n, len(builder.STEPS), words + "."
 
 
-def features():
+def cloud_label(b):
+    """How far a cloud agent's feature has got, in words."""
+    stage = b["stage"]
+    if stage == "cloud-working":
+        gone = int((time.time() - b["fired_at"]) // 60)
+        return "%s, %s" % (CLOUD_DOING[b["kind"]], "just started" if gone < 1 else "%d min so far" % gone if gone < 120 else
+                           "%d hours so far" % (gone // 60))
+    if stage == "trying":
+        at = (b.get("progress") or {}).get("step")
+        return CLOUD[stage] + DOING.get(at, "merging it in a copy")
+    if stage in ("cloud-start", "cloud-try") and b.get("not_before", 0) > time.time() and b.get("waits"):
+        return "Waiting: " + b["waits"]
+    if stage == "ready" and b.get("no_trial"):
+        return "Ready to look at on GitHub"
+    return CLOUD.get(stage) or STAGES.get(stage, stage)
+
+
+def cloud_link(b, p, base):
+    if b["stage"] in ("new", "offered", "cloud-start") and b["round"] == 1:
+        return "%s/cloud?id=%s&key=%s" % (base, b["id"], b["key"]) if base else None
+    if b["stage"] == "ready" and not b.get("no_trial"):
+        return (p.get("trial") or {}).get("url")
+    if b["stage"] in ("cloud-working", "quiet"):
+        return b.get("session_url") or b.get("pr_url")
+    return b.get("pr_url")
+
+
+def agent_text(bid, key):
+    """(title, project, the exact text an agent was or would be started with), or None."""
+    b = next((b for b in builder.everything() if b["id"] == bid and b.get("cloud") and b["key"] == key), None)
+    return b and (b["title"], b["project"], cloud.message(b))
+
+
+def features(base=None):
     projects = inbox.buildable()
     path = inbox.config().get("feature_queue")
     queued = {e["id"]: e for e in inbox.entries(path)} if path else {}
@@ -59,7 +103,9 @@ def features():
                 "state": b["stage"] if b else "large" if e["size"] == "large" else "kept", "link": None}
         if b and not (b["stage"] == "left" and e and e["size"] == "large"):
             item["label"] = STAGES.get(b["stage"], b["stage"])
-            if b["stage"] == "building" and b.get("progress"):
+            if b.get("cloud"):
+                item.update(state=LOOKS.get(b["stage"], b["stage"]), label=cloud_label(b), link=cloud_link(b, p, base))
+            elif b["stage"] == "building" and b.get("progress"):
                 item["step"], item["steps"], item["label"] = progress(b)
             elif b["stage"] == "building":
                 item["label"] += " since " + time.strftime("%H:%M", time.localtime(questions.epoch(b["updated_at"])))
@@ -96,10 +142,23 @@ def notes():
     return out[:MOST]
 
 
-def view():
-    """{"features": [...], "notes": [...], "trouble": why a part is missing, or None}"""
+def spoken():
+    """What is being built and what waits for the user, to be read out."""
+    open_ = [q for q in questions.load() if q["status"] == "waiting" and questions.epoch(q["ask_at"]) <= time.time()]
+    busy = [f for f in features() if f["state"] not in ("kept", "large", "left")]
+    words = ["%s, for %s: %s." % (f["title"].rstrip("."), f["project"], f["label"].rstrip(".")) for f in busy[:5]]
+    if len(busy) > 5:
+        words.append("And %d more." % (len(busy) - 5))
+    if open_:
+        words.append("%s waiting for your answer on the phone." % ("One question is" if len(open_) == 1 else "%d questions are" % len(open_)))
+    return " ".join(words) or "Nothing is being built, and nothing is waiting for you."
+
+
+def view(base=None):
+    """{"features": [...], "notes": [...], "trouble": why a part is missing, or None}
+    [base] is this server's own address, for links to its pages."""
     out = {"features": [], "notes": [], "trouble": None}
-    for name, part in (("features", features), ("notes", notes)):
+    for name, part in (("features", lambda: features(base)), ("notes", notes)):
         try:
             out[name] = part()
         except (inbox.InboxError, OSError, ValueError) as exc:
