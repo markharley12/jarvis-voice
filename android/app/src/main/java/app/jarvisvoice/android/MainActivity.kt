@@ -34,8 +34,10 @@ import android.widget.TextView
 import app.jarvisvoice.core.Chat
 import app.jarvisvoice.core.Client
 import app.jarvisvoice.core.HttpError
+import app.jarvisvoice.core.QuestionBook
 import app.jarvisvoice.core.Session
 import app.jarvisvoice.core.Settings
+import app.jarvisvoice.core.Waiting
 import java.util.concurrent.Executors
 
 /** Settings are kept on the phone: the server URL, the mic, and how Jarvis behaves. */
@@ -63,6 +65,11 @@ class Prefs(ctx: Context) {
     var askedOverlay: Boolean
         get() = p.getBoolean("askedOverlay", false)
         set(v) = p.edit().putBoolean("askedOverlay", v).apply()
+    /** The Waiting screen's last answer from the PC, and when: shown while the PC is off (v0.12). */
+    var waiting: String
+        get() = p.getString("waiting", "") ?: ""
+        set(v) = p.edit().putString("waiting", v).putLong("waitingAt", System.currentTimeMillis()).apply()
+    val waitingAt: Long get() = p.getLong("waitingAt", 0)
     /** Tests only (set by tools/ui_smoke.py): place the call even with no headset, as on the emulator. */
     val callTest: Boolean get() = p.getBoolean("callTest", false)
     /** Tests only (set by tools/screenshots.py): no dead-mic check, as the emulator's mic is always silent. */
@@ -83,6 +90,7 @@ object Bus {
     var onQuestion: ((String?) -> Unit)? = null
     var onInfo: ((String) -> Unit)? = null
     var onClear: (() -> Unit)? = null
+    var onWaiting: (() -> Unit)? = null
     @Volatile var isRunning = false
         private set
     @Volatile var lastStatus = "Off"
@@ -116,6 +124,8 @@ object Bus {
     }
     fun running(r: Boolean) { isRunning = r; main.post { onRunning?.invoke(r); FloatingBubble.sync() } }
     fun question(q: String?) { question = q; main.post { onQuestion?.invoke(q) } }
+    /** The phone questions changed: the count on the Waiting button may have. */
+    fun waiting() { main.post { onWaiting?.invoke() } }
     fun info(t: String) { info = t; main.post { onInfo?.invoke(t) } }
 }
 
@@ -131,6 +141,8 @@ class MainActivity : Activity() {
     private lateinit var orb: Orb
     private lateinit var stopButton: Button
     private lateinit var hero: LinearLayout
+    private lateinit var waitingButton: Button
+    private var waitingRun = 0
     private lateinit var status: TextView
     private lateinit var chatTitle: TextView
     private lateinit var chatInfo: TextView
@@ -184,6 +196,9 @@ class MainActivity : Activity() {
             setTextColor(Palette.TEXT)
             paint.shader = LinearGradient(0f, 0f, 90 * dp, 0f, Palette.CYAN, Palette.VIOLET, Shader.TileMode.CLAMP)
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        // What needs an answer, and how the rest is getting on (28 Dec 2026).
+        waitingButton = pill("Waiting", Palette.SURFACE, Palette.TEXT, Palette.LINE).apply { setOnClickListener { waiting() } }
+        header.addView(waitingButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = px(8) })
         // The voice commands, one tap away (1 Oct 2026); saying "voice
         // commands" reads the same list aloud.
         header.addView(pill("Commands", Palette.alpha(Palette.VIOLET, 36), Palette.VIOLET, Palette.alpha(Palette.VIOLET, 110)).apply {
@@ -288,13 +303,19 @@ class MainActivity : Activity() {
     private fun askFrom(intent: Intent?) {
         val id = intent?.getStringExtra(PhoneQuestions.EXTRA_ID) ?: return
         intent.removeExtra(PhoneQuestions.EXTRA_ID)          // once, not again when the screen is rebuilt
+        ask(id)
+    }
+
+    /** The whole question, and a box for the answer. [then] runs after it, answered or not. */
+    private fun ask(id: String, then: () -> Unit = {}) {
         val question = PhoneQuestions.question(this, id) ?: return
         val sheet = Sheet(this, "Jarvis has a question")
         sheet.text(question, Palette.TEXT, 16f)
         val box = sheet.input("", "Your answer", "Answer")
-        sheet.buttons("Later" to {}, "Send" to {
+        sheet.buttons("Later" to { then() }, "Send" to {
             val t = box.text.toString()
             if (t.isNotBlank()) { PhoneQuestions.reply(this, id, t); status.text = "Answer saved" }
+            then()
         })
         sheet.show()
     }
@@ -317,6 +338,8 @@ class MainActivity : Activity() {
         // command that switched chats): read it back.
         Bus.onInfo = { showChat(); refreshChat() }
         Bus.onClear = { redraw() }
+        Bus.onWaiting = { showWaiting() }
+        showWaiting()
         showRunning(Bus.isRunning)
         showQuestion(Bus.question)
         showChat()
@@ -359,7 +382,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         Bus.screen(false)
         Bus.onStatus = null; Bus.onLine = null; Bus.onRunning = null
-        Bus.onQuestion = null; Bus.onInfo = null; Bus.onClear = null
+        Bus.onQuestion = null; Bus.onInfo = null; Bus.onClear = null; Bus.onWaiting = null
         super.onStop()
     }
 
@@ -540,6 +563,94 @@ class MainActivity : Activity() {
             }
             showChat()
         }
+    }
+
+    // ---- the Waiting screen (v0.12): questions, features being built, saved notes
+
+    private fun showWaiting() {
+        val n = PhoneQuestions.unanswered(this)
+        waitingButton.text = if (n == 0) "Waiting" else "Waiting $n"
+        waitingButton.contentDescription = if (n == 0) "Waiting" else "Waiting: $n to answer"
+        waitingButton.setTextColor(if (n == 0) Palette.TEXT else Palette.AMBER)
+        waitingButton.background = ui.ripple(if (n == 0) Palette.SURFACE else Palette.alpha(Palette.AMBER, 36), 22f,
+            if (n == 0) Palette.LINE else Palette.alpha(Palette.AMBER, 130))
+    }
+
+    /** Opens at once with what the phone has, then again with the PC's answer. */
+    private fun waiting() {
+        val sheet = Sheet(this, "Waiting")
+        fillWaiting(sheet, "Updating…")
+        sheet.buttons("Check inbox" to { refreshWaiting(sheet, "Checking the inbox…") { it.checkInbox() } }, keepOpen = true)
+        sheet.show()
+        refreshWaiting(sheet, null) { "" }
+    }
+
+    private fun refreshWaiting(sheet: Sheet, busy: String?, first: (Client) -> String) {
+        val c = client() ?: return fillWaiting(sheet, "Set the server URL first (Settings)")
+        if (busy != null) fillWaiting(sheet, busy)
+        val run = ++waitingRun
+        // Its own thread: an inbox check can take a minute, and Chats and the rest share [bg].
+        Thread({
+            val note = try {
+                val said = first(c)
+                val got = c.waiting()
+                Waiting.parse(got)                    // only keep what can be read back
+                prefs.waiting = got
+                PhoneQuestions.exchange(applicationContext)
+                said
+            } catch (e: HttpError) { explain(e) } catch (e: org.json.JSONException) { explain(e) } catch (_: Exception) {
+                "The PC can't be reached, so this may be out of date" +
+                    (if (prefs.waitingAt > 0) " (from ${clock(prefs.waitingAt)})" else "") +
+                    ". You can still answer: it's sent when the PC is back."
+            }
+            // Only the latest has the say: opening the list mustn't wipe out "Checking the inbox…".
+            runOnUiThread { if (sheet.dialog.isShowing && run == waitingRun) fillWaiting(sheet, note) }
+        }, "jarvis-waiting").start()
+    }
+
+    private fun clock(t: Long) = java.text.SimpleDateFormat("EEE d MMM HH:mm", java.util.Locale.getDefault()).format(t)
+
+    private fun fillWaiting(sheet: Sheet, note: String) {
+        sheet.body.removeAllViews()
+        if (note.isNotBlank()) sheet.text(note, size = 13f)
+        val now = System.currentTimeMillis()
+        val (due, later) = PhoneQuestions.all(this).partition { it.answered || it.askAt <= now }
+        sheet.section("Questions for you")
+        if (due.isEmpty()) sheet.text("Nothing needs an answer.")
+        for (q in due) {
+            if (q.answered) sheet.row(q.question, "You said “${q.reply}”. " + (q.note ?: if (q.stage == QuestionBook.Stage.SENT)
+                "The PC is dealing with it" else "Goes to the PC when it can be reached"), icon = "✓", accent = Palette.GREEN)
+            else sheet.row(q.question, "Tap to answer", icon = "?", accent = Palette.AMBER) { ask(q.id) { waiting() } }
+        }
+        for (q in later) sheet.row(q.question, "Comes up ${clock(q.askAt)}", icon = "◷", accent = Palette.VIOLET) { ask(q.id) { waiting() } }
+
+        val w = try { Waiting.parse(prefs.waiting) } catch (_: org.json.JSONException) { return }
+        w.trouble?.let { sheet.text("Some of this is missing: $it", Palette.RED, 13f) }
+        sheet.section("Features")
+        if (w.features.isEmpty()) sheet.text("None in the queue.")
+        for (f in w.features) {
+            val (icon, colour) = look(f.state)
+            val open = f.link?.let { link -> { openLink(link) } }
+            sheet.row(f.title, f.project + " · " + f.label + (if (open != null) ". Tap to open it" else ""), icon = icon,
+                accent = colour, onClick = open)
+        }
+        sheet.section("Notes saved from chats")
+        if (w.notes.isEmpty()) sheet.text("None.")
+        for (n in w.notes) { val (icon, colour) = look(n.state); sheet.row(n.title, n.label, icon = icon, accent = colour) }
+    }
+
+    /** An icon and a colour for a stage; one this version doesn't know looks like something just sitting there. */
+    private fun look(state: String): Pair<String, Int> = when (state) {
+        "ready", "asked", "new", "stuck" -> "!" to Palette.AMBER
+        "building", "queued", "going-live", "undoing", "sent" -> "⚙" to Palette.CYAN
+        "live", "done" -> "✓" to Palette.GREEN
+        "failed" -> "✕" to Palette.RED
+        else -> "•" to Palette.VIOLET
+    }
+
+    private fun openLink(link: String) {
+        try { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(link))) }
+        catch (_: android.content.ActivityNotFoundException) { status.text = "No browser to open $link" }
     }
 
     private fun newChat() {

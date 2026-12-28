@@ -237,6 +237,40 @@ def test_builder_asks_only_about_small_ones_in_its_projects():
         box.until(lambda: box.store.get(q["id"])["status"] == "cancelled")
 
 
+def test_waiting_view():
+    """The app's Waiting screen: every feature with where it has got to, and the notes."""
+    def view(box):
+        done = subprocess.run([sys.executable, "-c", "import json, waiting; print(json.dumps(waiting.view()))"], cwd=SERVER,
+                              env=box.env, capture_output=True, text=True, check=True)
+        return json.loads(done.stdout)
+
+    def note(kind, status, message="", at="2020-01-01T00:00:00+00:00"):
+        return {"title": kind + " " + status, "kind": kind, "status": status, "message": message, "updated_at": at, "text": "SECRET"}
+
+    with builder("write page.html hello") as box:
+        box.feature("words", "note-bbbbbbbb", title="Big one", size="large")
+        box.asked("Shall I build it?")
+        fresh = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        box.write("inbox.json", {"version": 1, "notes": {
+            "n1": note("idea", "kept"), "n2": note("course", "failed", "No."), "n3": note("course", "done", "Ready.", fresh),
+            "n4": note("course", "done", "Long ago."), "n5": note("feature", "done")}})
+        got = view(box)
+        assert [(f["title"], f["project"], f["label"], f["link"]) for f in got["features"]] == [
+            ("New page", "My App", "Waiting for your yes", None), ("Big one", "My App", "Large, for a Claude project", None)], got
+        assert [n["label"] for n in got["notes"]] == ["Didn't work: No.", "Ready.", "Idea, kept in Drive"], got
+        assert "SECRET" not in json.dumps(got) and got["trouble"] is None
+        box.reply("Shall I build it?", "yes")
+        box.asked("ready to try")
+        assert view(box)["features"][0]["link"] == "https://pc.example.ts.net:8444/"
+        box.reply("ready to try", "go live")
+        box.asked("is live")
+        assert view(box)["features"][0]["label"].startswith("Live"), view(box)
+        with open(box.path("inbox.json"), "w") as fh:
+            fh.write("{oops")
+        got = view(box)
+        assert "isn't valid JSON" in got["trouble"] and got["features"] and got["notes"] == []
+
+
 def test_builder_no_and_unclear():
     with builder("write page.html x") as box:
         assert "I didn't follow that" in box.reply("Shall I build it?", "the weather is nice")

@@ -373,7 +373,7 @@ class JarvisService : Service() {
     }
 
     companion object {
-        const val VERSION = "0.11"
+        const val VERSION = "0.12"
         private const val DEAD_LEVEL: Short = 2
         private const val DEAD_FRAMES = 40             // 4 s
         const val ACTION_STOP = "app.jarvisvoice.STOP"

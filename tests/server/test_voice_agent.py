@@ -161,6 +161,7 @@ class TestServer:
                    FAKE_CLAUDE_LOG=self.fake_log, VOICE_AGENT_ANSWER_RETRY="0.3",
                    FAKE_CLAUDE_TROUBLE=os.path.join(self.state, "trouble"),
                    JARVIS_INBOX_CONFIG=os.path.join(self.state, "inbox-conf.json"),   # never the user's own
+                   JARVIS_BUILDER_CONFIG=os.path.join(self.state, "builder-conf.json"),
                    FAKE_DRIVE=os.path.join(self.state, "drive.json"))
         self.proc = subprocess.Popen(["python3", SERVER, "--port", str(self.port)], env=env,
                                      stdout=open(self.log_path, "w"), stderr=subprocess.STDOUT,
@@ -1332,6 +1333,7 @@ class Inbox:
         self.write("drive.json", {"folder": self.folder, "files": self.files, "trouble": self.trouble})
         env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
                    JARVIS_INBOX_CONFIG=os.path.join(self.state, "conf.json"),
+                   JARVIS_BUILDER_CONFIG=os.path.join(self.state, "builder-conf.json"),
                    FAKE_DRIVE=os.path.join(self.state, "drive.json"),
                    FAKE_CLAUDE_LOG=os.path.join(self.state, "calls.jsonl"))
         done = subprocess.run(["python3", os.path.join(SCRIPTS, "inbox.py"), *(args or ("run",))], env=env,
@@ -1496,6 +1498,8 @@ def test_inbox_checked_by_voice(srv):
             json.dump(data, fh)
     assert "New: Shed (idea)." in said()
     assert "Nothing new" in said()
+    assert srv.post("/voice/api/waiting/check")[1]["message"] == "Nothing new in the inbox."
+    assert [n["label"] for n in srv.get_private("/voice/api/waiting")[1]["notes"]] == ["Idea, kept in Drive"]
     with open(os.path.join(srv.state, "inbox.lock")) as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         assert "already being read" in said()

@@ -40,7 +40,10 @@ class QuestionBook(private val load: () -> String?, private val save: (String) -
 
     data class Entry(val id: String, val round: Int, val question: String, val askAt: Long, val stage: Stage,
                      val nextAt: Long, val swipes: Int = 0, val reply: String = "", val replyId: String = "",
-                     val repliedAt: Long = 0, val note: String? = null)
+                     val repliedAt: Long = 0, val note: String? = null) {
+        val answered get() = stage == Stage.UNSENT || stage == Stage.SENT
+        fun needsAnswer(now: Long) = !answered && askAt <= now
+    }
 
     private val entries = LinkedHashMap<String, Entry>()
 
@@ -84,6 +87,12 @@ class QuestionBook(private val load: () -> String?, private val save: (String) -
         put(it.copy(stage = Stage.SHOWN))
         Notice.Ask(it.id, it.question)
     }
+
+    /** For the Waiting screen: every question the phone knows of, the ones that need an answer now first. */
+    fun all(): List<Entry> = entries.values.sortedWith(compareBy({ it.answered }, { it.askAt }))
+
+    /** How many need an answer now. One swiped away still does. */
+    fun unanswered(now: Long): Int = entries.values.count { it.needsAnswer(now) }
 
     /** Every notification that should be up, for after a restart has cleared them. */
     fun current(): List<Notice> = entries.values.mapNotNull {

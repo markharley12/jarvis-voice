@@ -238,6 +238,18 @@ at the top of `builder.py`. `server/setup.sh builder` installs the service, and
 If the computer goes off, it carries on when it is next on, and asks after the
 second time.
 
+### Seeing what's waiting
+
+The **Waiting** button on the app's main screen shows how many phone questions
+need an answer. Tapping it lists the questions (tap one to answer), each queued
+feature and how far it has got, and the notes. A feature that's ready to try
+opens its trial with a tap. **Check inbox** reads the inbox straight away
+instead of waiting for the hourly check.
+
+With the computer off, the questions still come from the phone's own copy and
+can be answered. The rest is the last list the phone fetched, with its time.
+The server's side is `server/waiting.py`, at `GET /voice/api/waiting`.
+
 ### Handing a note to an app
 
 An app takes notes at `POST <url>/api/note` with `{"id", "text"}`, and says how
@@ -361,6 +373,7 @@ Inside the app:
   also notices when Android silences the mic, and restarts it.
 - `core/QuestionBook.kt` and `android/PhoneQuestions.kt`: phone questions. The
   phone's own copy, and the job, alarm and notifications around it.
+- `core/Waiting.kt`: the server's list for the Waiting screen.
 - `android/Call.kt`: Jarvis as a Telecom self-managed call.
 
 ## Tests
@@ -383,6 +396,7 @@ python3 tools/ui_smoke.py                    # the real app on a phone or emulat
 ```
 
 ```bash
+python3 tools/waiting_smoke.py               # the Waiting screen on the emulator, computer on and off
 python3 tools/question_smoke.py              # phone questions on the emulator: computer off, phone restarted, computer back
 ```
 

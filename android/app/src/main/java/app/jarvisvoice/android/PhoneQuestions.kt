@@ -57,8 +57,13 @@ object PhoneQuestions {
         val r = fn(b)
         b.due(System.currentTimeMillis()).forEach { show(ctx, it) }
         setAlarm(ctx, b.nextAt())
+        Bus.waiting()
         r
     }
+
+    /** The phone's own copy, for the Waiting screen: there with the PC off. */
+    fun all(ctx: Context): List<QuestionBook.Entry> = synchronized(lock) { book(ctx).all() }
+    fun unanswered(ctx: Context): Int = synchronized(lock) { book(ctx).unanswered(System.currentTimeMillis()) }
 
     /** The app opened, the phone started, or the app was updated: put everything back in place. */
     fun start(ctx: Context, repost: Boolean = false) {

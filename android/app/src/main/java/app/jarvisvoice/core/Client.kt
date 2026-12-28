@@ -203,6 +203,14 @@ class Client(base: String) {
             .put("text", text).put("replied_at", repliedAt), 15_000)
     }
 
+    // ---- v0.12: the Waiting screen
+
+    /** Features and saved notes, as the server words them: see [Waiting]. */
+    fun waiting(): String = String(request("GET", "/api/waiting", null, null, 20_000, 5_000))
+
+    /** Read the inbox now. Returns what was found, in words. Takes a few seconds, more with several new notes. */
+    fun checkInbox(): String = postJson("/api/waiting/check", JSONObject(), 300_000).optString("message")
+
     /** Diagnostics: one "client:" line in the server's journal. Never throws. */
     fun log(event: String, fields: Map<String, Any?> = emptyMap()) {
         try {

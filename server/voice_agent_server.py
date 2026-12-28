@@ -63,6 +63,7 @@ from urllib.parse import parse_qs
 import inbox
 import phone_answers
 import phone_questions
+import waiting
 
 HOME = os.path.expanduser("~")
 # The folder Claude works in: its CLAUDE.md applies, and files in it may be
@@ -1870,7 +1871,7 @@ class Handler(BaseHTTPRequestHandler):
                              "chat": {"id": sid, "context": info.get("context"), "model": info.get("model"),
                                       "origin": info.get("origin")}})
         elif path.endswith(("/api/chats", "/api/projects", "/api/sessions", "/api/transcript", "/api/usage",
-                            "/api/usage/plan", "/api/questions")):
+                            "/api/usage/plan", "/api/questions", "/api/waiting")):
             # These return what was said in past sessions, so like every POST
             # they need the header: a page on another site can't send it
             # without a CORS preflight, which this server never answers.
@@ -1899,6 +1900,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"questions": phone_questions.phone_view()})
                 except phone_questions.QuestionError as exc:
                     self._json(exc.code, {"error": str(exc)})
+            elif path.endswith("/api/waiting"):
+                self._json(200, waiting.view())
             elif path.endswith("/api/usage/plan"):
                 try:
                     self._json(200, plan_usage())
@@ -2001,6 +2004,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _answers.nudge()
             self._json(200, {"ok": True, "status": q["status"]})
+        elif path.endswith("/api/waiting/check"):
+            # The app's "Check inbox": what "check my inbox" does, without speech.
+            try:
+                news, trouble = inbox.check()
+                self._json(200, {"message": " ".join(short(t, 300) for t in news + trouble) or "Nothing new in the inbox."})
+            except (inbox.InboxError, OSError) as exc:
+                self._json(502, {"error": "Couldn't check the inbox: %s" % exc})
         elif path.endswith("/api/chats/compact"):
             self._compact()
         elif path.endswith(("/api/settings", "/api/chats/open", "/api/chats/rename")):
