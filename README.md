@@ -173,24 +173,36 @@ Summary: Went through x^2 + 6x + 5 step by step.
 Unclear: why the 9 is subtracted again
 ```
 
-`Hint` is `make a course`, `idea`, `task`, `just a reminder` or `not sure`. A
-kind with an app in the settings is handed over. The others are listed and left
-where they are.
+`Hint` is `make a course`, `new feature`, `idea`, `task`, `just a reminder` or
+`not sure`. A kind with an app in the settings is handed over. The others are
+listed and left where they are.
+
+**A feature to build later** in one of your projects is `Hint: new feature`,
+with a `Repo:` line naming the project. With `feature_queue` in the settings, it
+is added to that Markdown file, under the project's heading, for you or a later
+Claude session to pick up. Jarvis judges it small or large (or takes the note's
+`Size:` line), and a [phone question](#phone-questions) tells you and lets you
+correct that. Jarvis never starts building one. In a git repo the addition is
+committed, unless the file had uncommitted changes. Put the file in your
+working folder, so your reply can change it, and somewhere private.
 
 It needs the Google Drive connector in your Claude account, and
 `~/.config/jarvis/inbox.json`. The folder's id is the last part of its address:
 
 ```json
 {"folder": "<the Drive folder's id>",
- "apps": {"course": {"name": "Rabbit Hole", "url": "http://127.0.0.1:8791"}}}
+ "apps": {"course": {"name": "Rabbit Hole", "url": "http://127.0.0.1:8791"}},
+ "feature_queue": "~/notes/feature-queue.md"}
 ```
 
 `server/setup.sh inbox` then installs a timer that runs `server/inbox.py run`
 two minutes after the computer starts and every hour. `list`, `as` (correct a
-note's kind) and `retry` are the other commands.
+note's kind) and `retry` are the other commands. To check at once, say "check my
+inbox" to Jarvis. Drive can take a few minutes to show a new note.
 
 **What the reading session may do.** Search and read in Drive, nothing else: no
-shell, web or files, and nothing in Drive is changed or deleted. Notes that
+shell, web or files, and nothing in Drive is changed or deleted. The script,
+not a session, writes the feature queue. Notes that
 have been dealt with are remembered in `inbox.json` in the state folder,
 readable only by you. That file keeps each note's text.
 

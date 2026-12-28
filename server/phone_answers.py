@@ -119,7 +119,7 @@ def dirty_files(repo):
     return [os.path.join(top.stdout.strip(), e[3:]) for e in r.stdout.split("\0") if e]
 
 
-def commit(repo, edited, dirty_before, question):
+def commit(repo, edited, dirty_before, question, prefix="Phone answer: "):
     """Commit the edited files that were clean before. Returns (hash or None, files left uncommitted)."""
     now = dirty_files(repo)
     if now is None:
@@ -132,7 +132,7 @@ def commit(repo, edited, dirty_before, question):
     # "commit -- files" takes only those files, whatever else is staged.
     if _git(repo, "add", "--", *mine).returncode:
         return None, changed
-    r = _git(repo, "commit", "-q", "-m", "Phone answer: " + question, "--", *mine)
+    r = _git(repo, "commit", "-q", "-m", prefix + question, "--", *mine)
     if r.returncode:
         sys.stderr.write("questions: commit failed: %s\n" % (r.stderr or r.stdout).strip()[-300:])
         _git(repo, "reset", "-q", "--", *mine)

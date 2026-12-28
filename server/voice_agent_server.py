@@ -60,6 +60,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+import inbox
 import phone_answers
 import phone_questions
 
@@ -222,7 +223,7 @@ changed", "commit the reading list"). One command per call, no chains, so each \
 question means one thing. If the answer is no, don't retry the same thing; ask \
 what they want. sudo, git push and recursive rm are blocked outright in voice mode.
 - Jarvis handles some spoken phrases itself, and they never reach you: new \
-chat, compact this chat, list my chats, switch to a chat, use a model, set \
+chat, compact this chat, check my inbox, list my chats, switch to a chat, use a model, set \
 effort, set approvals, usage, and "voice commands" for the list. If asked what can be said, \
 suggest saying "voice commands".
 The working folder's CLAUDE.md rules still apply.""".format(who=USER_CAP, whom=USER)
@@ -1537,6 +1538,7 @@ _COMMANDS = [
                  r"(?:use )?level (?P<m>one|two|three|four|[1-4]|won|too|free|fore) approval(?:s|'s)?|"
                  r"(?P<p1>ask (?:me )?(?:for|about|before) everything)|(?P<p2>(?:standard|normal|default) approval(?:s|'s)?)|"
                  r"(?P<p3>(?:only )?ask (?:me )?(?:before|about|for) changes)|(?P<p4>ask (?:me )?nothing)"),
+    ("inbox", r"check (?:my |the |your )?(?:jarvis )?inbox|(?:is there )?anything (?:new )?in (?:my |the )?(?:jarvis )?inbox"),
     ("usage", r"usage|(?:what(?:'s| is) )?(?:my|the) usage|how much (?:have i|did i) (?:used|use|spent|spend)(?: today| this week)?|"
               r"how much (?:has|is) (?:this|it) cost(?:ing)?(?: me)?"),
     ("status", r"(?:what|which) chat (?:is this|am i (?:in|on))|(?:what|which) model (?:is this|are you(?: using| on)?|am i (?:using|on))|"
@@ -1557,7 +1559,7 @@ HELP_TEXT = ("Here's what you can say, on its own. New chat. Compact this chat. 
              "Switch to the, then a word from its name, chat. Or go back to the last chat. "
              "Use Sonnet, Opus, Fable, Haiku, or the default model. Set effort to low, medium, high or max. "
              "Set approvals to one, two, three or four: one asks before everything, four asks nothing. "
-             "How much have I used. Which chat is this. And voice commands, for this list again. "
+             "Check my inbox, for notes saved from Claude chats. How much have I used. Which chat is this. And voice commands, for this list again. "
              "When I ask a question, say yes or no. Anything else goes to Claude, "
              "and the hang-up button ends me.")
 
@@ -1628,7 +1630,7 @@ _NEAR_FRAMES = [
 _NEAR_PHRASES = [("help", "voice commands"), ("help", "what can i say"), ("new", "new chat"),
                  ("new", "start a new chat"), ("compact", "compact this chat"), ("compact", "compact the chat"),
                  ("chats", "list my chats"), ("previous", "go back to the last chat"),
-                 ("usage", "how much have i used"), ("status", "which chat is this")]
+                 ("usage", "how much have i used"), ("status", "which chat is this"), ("inbox", "check my inbox")]
 
 
 def _nearest(word, choices, aliases, cutoff):
@@ -1778,6 +1780,13 @@ def run_command(command, emit):
         elif name == "approval":
             update_state(lambda s: s.__setitem__("approval", arg))
             speaker.say("Approval level %d. %s" % (arg, APPROVAL_SPOKEN[arg]))
+        elif name == "inbox":
+            speaker.say("Checking your inbox.")
+            try:
+                news, trouble = inbox.check()
+                speaker.say(" ".join(news + trouble) or "Nothing new. A note saved in the last few minutes may not show yet.")
+            except (inbox.InboxError, OSError) as exc:
+                speaker.say("I couldn't check it: %s." % str(exc).rstrip("."))
         elif name == "usage":
             u = usage_summary()
             bits = ["Today, %d messages, about %s." % (u["today"]["turns"], _spoken_money(u["today"]["cost"])),

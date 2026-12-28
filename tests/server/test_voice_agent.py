@@ -24,6 +24,7 @@ openwakeword), piper, node, and Google Chrome with playwright-core.
 Nothing here touches the live service, its state or its session.
 """
 import contextlib
+import fcntl
 import http.server
 import json
 import os
@@ -158,7 +159,9 @@ class TestServer:
         env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
                    VOICE_AGENT_PROJECTS_DIR=self.projects, VOICE_AGENT_CLAUDE_SETTINGS=desk,
                    FAKE_CLAUDE_LOG=self.fake_log, VOICE_AGENT_ANSWER_RETRY="0.3",
-                   FAKE_CLAUDE_TROUBLE=os.path.join(self.state, "trouble"))
+                   FAKE_CLAUDE_TROUBLE=os.path.join(self.state, "trouble"),
+                   JARVIS_INBOX_CONFIG=os.path.join(self.state, "inbox-conf.json"),   # never the user's own
+                   FAKE_DRIVE=os.path.join(self.state, "drive.json"))
         self.proc = subprocess.Popen(["python3", SERVER, "--port", str(self.port)], env=env,
                                      stdout=open(self.log_path, "w"), stderr=subprocess.STDOUT,
                                      start_new_session=True)
@@ -1408,7 +1411,7 @@ def test_inbox_note_is_built_once():
         box.run()
         box.run()
         box.states["note-aaaaaaaa"] = {"state": "done", "message": "Ready.", "title": "Sums", "link": "#x"}
-        assert "done" in box.run()
+        assert "Sums: Ready." in box.run()
         box.run()
         note = box.notes()["note-aaaaaaaa"]
         assert (note["status"], note["made"], note["link"]) == ("done", "Sums", "#x"), note
@@ -1470,7 +1473,93 @@ def test_inbox_kind_corrected_by_hand():
         box.run("as", "note-aaaaaaaa", "course")
         box.run()
         assert len(box.posts) == 1
-        assert "already has" in box.run("as", "note-aaaaaaaa", "idea", ok=False)
+        assert "already been passed on" in box.run("as", "note-aaaaaaaa", "idea", ok=False)
+
+
+def test_inbox_checked_by_voice(srv):
+    """"Check my inbox" runs the same check as the timer, without a Claude
+    turn, and says what it found. Two checks can't overlap."""
+    vc = vas.voice_command
+    for phrase in ("Check my inbox.", "Jarvis, check the inbox now please", "check the Jarvis inbox", "Anything new in my inbox?"):
+        assert vc(phrase) == ("inbox", None), phrase
+    for normal in ("check my inbox for anything from the bank", "check my email", "empty my inbox"):
+        assert vc(normal) is None, normal
+
+    def said():
+        return " ".join(e["text"] for e in text_turn(srv, "Check my inbox") if e["type"] == "say")
+
+    assert "I couldn't check it: there are no settings yet" in said()
+    for name, data in (("inbox-conf.json", {"folder": "folder-0123456789", "apps": {}}),
+                       ("drive.json", {"folder": "folder-0123456789", "files": {
+                           "note-aaaaaaaa": {"title": "x", "mimeType": "text/plain", "text": "Topic: Shed\nHint: idea"}}})):
+        with open(os.path.join(srv.state, name), "w") as fh:
+            json.dump(data, fh)
+    assert "New: Shed (idea)." in said()
+    assert "Nothing new" in said()
+    with open(os.path.join(srv.state, "inbox.lock")) as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        assert "already being read" in said()
+
+
+FEATURE = "Topic: Dark mode\nHint: new feature\nRepo: Rabbit Hole\nSaved: 2026-03-02\n\nSummary:\nEasier at night.\n## Not a heading"
+
+
+def test_inbox_feature_goes_in_the_queue():
+    """A feature is added under its project once, quoted, and committed; no app
+    or coding session hears of it. An entry deleted when built stays deleted."""
+    with inbox() as box:
+        notes_repo()
+        path = os.path.join(vas.REPO, "queue.md")
+        box.write("conf.json", dict(json.load(open(os.path.join(box.state, "conf.json"))), feature_queue=path))
+        box.add("note-aaaaaaaa", FEATURE)
+        box.add("note-bbbbbbbb", "Topic: Louder\nHint: new feature\nSummary: a small one, more volume.")
+        box.add("note-cccccccc", FEATURE.replace("Dark mode", "Search").replace("Rabbit Hole", "rabbit-hole"))
+        assert "Queued for rabbit-hole" in box.run()
+        text = open(path).read()
+        assert [l for l in text.split("\n") if l.startswith("#")] == [
+            "# Feature queue", "## rabbit-hole", "### Dark mode", "### Search", "## project-not-given", "### Louder"], text
+        assert "Size: large · Saved 2026-03-02\n\n> Summary:\n> Easier at night.\n> ## Not a heading\n<!--" in text, text
+        assert "Hint" not in text and box.posts == []
+        asked = json.load(open(os.path.join(box.state, "questions.json")))["questions"]
+        assert [q["question"] for q in asked] == [
+            '"Dark mode" is queued for rabbit-hole. It looks like a large job, so one for a Claude project. Right, or is it small?',
+            '"Louder" is queued for project-not-given. It looks like a small job. Right, or is it large?',
+            '"Search" is queued for rabbit-hole. It looks like a large job, so one for a Claude project. Right, or is it small?'], asked
+        assert not any("Easier at night" in q["context"] for q in asked)
+        assert git("status", "--porcelain").strip() == "" and "Feature queued: Louder" in git("log", "--format=%s")
+        with open(path, "w") as fh:
+            fh.write("# Mine\n\n## rabbit-hole\n\n## zebra\n\nleft alone\n")
+        box.run()
+        assert "Dark" not in open(path).read()
+        assert len(json.load(open(os.path.join(box.state, "questions.json")))["questions"]) == 3
+        box.add("note-dddddddd", FEATURE.replace("Dark mode", "Fonts"))
+        box.run()
+        text = open(path).read()
+        assert text.index("### Fonts") < text.index("## zebra") and text.endswith("left alone\n"), text
+        assert "queue.md" in git("status", "--porcelain")      # it had edits of the user's, so they are not committed
+        assert all(n["status"] == "done" for n in box.notes().values())
+        git("add", "-A")
+        git("commit", "-q", "-m", "tidy")
+
+
+def test_inbox_feature_size_and_long_title():
+    """A Size line is believed without asking a model, and a long title still fits in a notification."""
+    with inbox() as box:
+        path = os.path.join(box.state, "queue.md")
+        box.write("conf.json", dict(json.load(open(os.path.join(box.state, "conf.json"))), feature_queue=path))
+        box.add("note-aaaaaaaa", FEATURE.replace("Dark mode", "x" * 400).replace("Saved:", "Size: small\nSaved:"))
+        box.run()
+        assert "Size: small · " in open(path).read() and len(box.calls()) == 2, box.calls()
+        q = json.load(open(os.path.join(box.state, "questions.json")))["questions"][0]
+        assert len(q["question"]) <= 300 and "small job" in q["question"], q
+
+
+def test_inbox_feature_without_a_queue_is_kept():
+    with inbox() as box:
+        box.add("note-aaaaaaaa", FEATURE)
+        box.run()
+        note = box.notes()["note-aaaaaaaa"]
+        assert (note["kind"], note["status"]) == ("feature", "kept") and box.posts == [], note
 
 
 def test_inbox_file_never_overwritten_when_broken():

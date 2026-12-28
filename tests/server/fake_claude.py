@@ -86,6 +86,9 @@ def inbox():
     with open(os.environ["FAKE_DRIVE"]) as fh:
         drive = json.load(fh)
     end = {"type": "result", "subtype": "success", "is_error": False, "result": "Topic: LIES"}
+    if '"size"' in (arg("--json-schema") or ""):
+        out(dict(end, structured_output={"size": "small" if "small" in prompt.split("<note>")[1] else "large"}))
+        return
     if "--json-schema" in sys.argv:
         out(dict(end, structured_output={"kind": "course" if "course" in prompt.split("<note>")[1] else "unsure"}))
         return
@@ -108,7 +111,7 @@ def inbox():
 
 
 def main():
-    if os.environ.get("FAKE_DRIVE"):
+    if "--no-session-persistence" in sys.argv and sys.argv[-1] != "/usage":
         inbox()
         return
     if sys.argv[-1] == "/usage":
