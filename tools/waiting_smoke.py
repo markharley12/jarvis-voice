@@ -207,7 +207,7 @@ def main():
         ui.tap_text("Check inbox")
         check("Check inbox says it's paused", ui.wait_text("The inbox is paused", 15), ui.screen_text()[:200])
         ui.tap(ui.find(ui.dump(), **{"content-desc": "Inbox", "package": PKG}))
-        ok = qs.wait(lambda: "The inbox is paused" not in ui.screen_text() and "Waiting for My Courses" in ui.screen_text(), 20)
+        ok = qs.wait(lambda: "Nothing new in the inbox" in ui.screen_text(), 20)       # what a check says when it has run
         check("switched back on, it checks at once", ok is not None and "Checks for new notes" in ui.screen_text() and not os.path.exists(mark),
               ui.screen_text()[:200])
         ui.tap_text("Dark mode")
