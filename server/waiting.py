@@ -9,6 +9,7 @@ import time
 
 import builder
 import cloud
+import estimates
 import inbox
 import phone_questions as questions
 
@@ -18,7 +19,7 @@ MOST = 30
 STAGES = {"new": "Waiting for your yes", "asked": "Waiting for your yes", "queued": "Next to be built",
           "building": "Being built", "ready": "Ready to try", "going-live": "Going live", "live": "Live. You can still undo it",
           "undoing": "Being taken out", "stuck": "Needs your answer", "left": "In the queue, not being built"}
-DOING = {"writing": "writing the code", "changing": "making your change", "fixing": "fixing a problem, go %d of " +
+DOING = {"planning": "planning it", "writing": "writing the code", "changing": "making your change", "fixing": "fixing a problem, go %d of " +
          str(builder.MAX_FIXES), "checking": "running the project's checks", "reviewing": "a second Claude is reading it through",
          "trial": "getting the trial copy ready"}
 CLOUD = {"new": "Waiting for your yes", "which": "Which project is it for?", "offered": "Waiting for your yes to a cloud agent",
@@ -34,39 +35,30 @@ LOOKS = {"which": "asked", "offered": "asked", "planned": "asked", "asks": "stuc
 KEPT = {"idea": "Idea, kept in Drive", "task": "Task, kept in Drive", "reminder": "Reminder, kept in Drive"}
 
 
-def minutes(seconds, up):
-    """Whole minutes, never 0."""
-    return max(1, int(seconds // 60) + (1 if up and seconds % 60 else 0))
-
-
 def progress(b):
     """(which step, of how many, the words) for a feature being built."""
     at = b["progress"]
-    n = builder.STEPS.index(at["step"]) + 1 if at["step"] in builder.STEPS else 1
+    n = builder.step_number(at["step"]) + 1
     doing = DOING[at["step"]] % at["go"] if at["step"] == "fixing" else DOING[at["step"]]
-    gone = time.time() - b["began"]
-    words = "Step %d of %d: %s. " % (n, len(builder.STEPS), doing)
-    words += "Just started" if gone < 60 else "%d min so far" % (gone // 60)
-    least, most, based_on = builder.time_left(b)
-    if least is None:
-        return n, len(builder.STEPS), words + ". This step is taking longer than it usually does."
-    low, high = minutes(least, up=False), minutes(most, up=True)
-    words += ", roughly %s min left if nothing needs fixing" % (high if low == high else "%d to %d" % (low, high))
-    if based_on < 3:
-        words += " (a guess: %s to go on)" % ("no past build" if not based_on else "%d past build%s" % (based_on, "s"[:based_on > 1]))
-    return n, len(builder.STEPS), words + "."
+    gone = estimates.so_far(time.time() - b["began"])
+    # The writing is what was estimated; once that is done, the estimate has had its say.
+    estimated = b.get("estimate") and at["step"] == "writing"
+    return n, len(builder.STEPS), "Step %d of %d: %s. %s%s%s." % (
+        n, len(builder.STEPS), doing, gone[0].upper(), gone[1:],
+        estimates.remaining(*builder.time_left(b), estimated, " if nothing needs fixing"))
 
 
 def cloud_label(b):
     """How far a cloud agent's feature has got, in words."""
     stage = b["stage"]
     if stage == "cloud-working":
-        gone = int((time.time() - b["fired_at"]) // 60)
-        return "%s, %s" % (CLOUD_DOING[b["kind"]], "just started" if gone < 1 else "%d min so far" % gone if gone < 120 else
-                           "%d hours so far" % (gone // 60))
+        return "%s, %s%s" % (CLOUD_DOING[b["kind"]], estimates.so_far(time.time() - b.get("started_at", b["fired_at"])),
+                             estimates.remaining(*builder.agent_time_left(b), b.get("estimate") and b["kind"] == "build"))
     if stage == "trying":
         at = (b.get("progress") or {}).get("step")
-        return CLOUD[stage] + DOING.get(at, "merging it in a copy")
+        return CLOUD[stage] + (DOING[at] + estimates.remaining(*builder.time_left(b), None) if at else "merging it in a copy")
+    if stage == "planned" and builder.build_time(b):
+        return "%s. Building it takes %s" % (CLOUD[stage], builder.build_time(b))
     if stage in ("cloud-start", "cloud-try") and b.get("not_before", 0) > time.time() and b.get("waits"):
         return "Waiting: " + b["waits"]
     if stage == "ready" and b.get("no_trial"):

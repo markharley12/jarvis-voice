@@ -75,12 +75,18 @@ def phone_answer(content, sid, model):
 
 def build(content, sid, model):
     """A session of builder.py's. "write FILE TEXT" lines are done, even for
-    files it isn't allowed; "impossible" gives up; "hang" stops there while
+    files it isn't allowed; "impossible" gives up; "takes N" is how many
+    minutes it says when asked to plan; "hang" stops there while
     $FAKE_CLAUDE_TROUBLE exists; told that a check or the review failed, it mends page.html."""
     def out(obj):
         print(json.dumps(obj), flush=True)
 
     out({"type": "system", "subtype": "init", "session_id": sid, "model": model})
+    if '"minutes"' in arg("--json-schema"):         # planning: "takes N" in the note is the estimate
+        said = re.search(r"takes (\S+)", content)
+        out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "total_cost_usd": TURN_COST,
+             "structured_output": {"plan": "Write it.", "minutes": float(said[1]) if said else 5}})
+        return
     if "failed. The end" in content or "A reviewer" in content:
         content = "write page.html mended"
     for name, text in re.findall(r"write (\S+) (.+)", content):

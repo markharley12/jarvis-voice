@@ -45,6 +45,7 @@ import urllib.error
 import urllib.request
 
 import inbox
+import phone_questions as questions
 
 FIRE_HOST = os.environ.get("JARVIS_FIRE_HOST") or "https://api.anthropic.com"
 GITHUB_API = os.environ.get("JARVIS_GITHUB_API") or "https://api.github.com"
@@ -231,6 +232,14 @@ def commit_as(c):
     return got["login"], "%d+%s@users.noreply.github.com" % (got["id"], got["login"])
 
 
+def when(stamp):
+    """GitHub's "2026-03-02T10:00:00Z" as seconds, or None."""
+    try:
+        return questions.epoch(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def pull(c, ref, number=None):
     """The pull request of this piece of work, or None. Found by its ref, and
     only on a branch of the repo itself: anyone can open one from a copy."""
@@ -246,7 +255,7 @@ def pull(c, ref, number=None):
             return {"number": int(pr["number"]), "url": "https://github.com/%s/pull/%d" % (c["repo"], pr["number"]),
                     "open": pr.get("state") == "open", "merged": bool(pr.get("merged_at")), "draft": bool(pr.get("draft")),
                     "head": str(head.get("sha")), "branch": str(head.get("ref")), "body": str(pr.get("body") or ""),
-                    "merge": pr.get("merge_commit_sha")}
+                    "merge": pr.get("merge_commit_sha"), "updated": when(pr.get("updated_at"))}
     return None
 
 
@@ -273,7 +282,9 @@ The payload starts with a ref, a round and a word after "Do:".
 plan: Read the code and work out how you would build the feature. Change no code. Create the branch \
 claude/jarvis-<ref> from the default branch with one empty commit, push it, and open a DRAFT pull request \
 from it. The description is the plan: what the user will see, what you would change and how, the choices you \
-made and why, and how it will be tested. Keep it under a page. If the payload has a <change>, revise the plan that is there \
+made and why, and how it will be tested. Keep it under a page. Also work out how long the build round will take \
+you, checks included: go by your own speed, which is much faster than a person's, and give your honest best guess, \
+not a safe one. If the payload has a <change>, revise the plan that is there \
 to answer it. Then stop.
 build: The owner has approved the plan. Build it on the pull request's branch, with tests and any docs. Run \
 all the project's own checks and fix what fails. Add what you did to the description, say plainly what you \
@@ -291,6 +302,8 @@ End every run by putting these at the very end of the description, replacing the
 The computer reads them, and nothing happens until they are there:
 Summary: <what the user will notice, one plain sentence, at most 110 characters, no file names>
 <!-- jarvis <ref> round <round>: <planned, ready or question> -->
+After a plan, put this line just above them:
+Estimate: <how long the build round will take you, in whole minutes, such as 40 min>
 
 Rules
 - Push only to claude/jarvis-<ref>. Never merge, never push to the default branch, never force-push, never \
@@ -350,7 +363,7 @@ def line(body, name):
 def plan_of(body):
     """The plan in a description, without the lines meant for this program."""
     text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    return re.sub(r"^[ \t>*_-]*(Summary|Question)[*_]*:.*$", "", text, flags=re.M | re.I).strip()[:MAX_PLAN]
+    return re.sub(r"^[ \t>*_-]*(Summary|Question|Estimate)[*_]*:.*$", "", text, flags=re.M | re.I).strip()[:MAX_PLAN]
 
 
 SECRET = re.compile(r"sk-ant-[\w-]{8,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY")

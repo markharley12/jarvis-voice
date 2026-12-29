@@ -126,15 +126,15 @@ def main():
             "Is the shed roof fixed?", "What did the timber cost?", "Dark mode", "My App · Ready to try", "Works offline",
             "Large, for a Claude project", "How tides work", "writing the lessons")), seen)
 
-        check("a running build shows its step and the time left", "Step 2 of 4: running the project's checks" in seen
-              and "min left if nothing needs fixing (a guess: 1 past build to go on)" in seen, seen)
+        check("a running build shows its step and the time left", "Step 3 of 5: running the project's checks" in seen
+              and "min left if nothing needs fixing, so ready by about" in seen and "(a guess: 1 earlier time to go on)" in seen, seen)
         path = os.path.join(pc.state, "builds.json")
         with open(path) as fh:
             data = json.load(fh)
         data["builds"]["note-cccccccc"] = building("reviewing", 420, 5)
         with open(path, "w") as fh:
             json.dump(data, fh)
-        check("it moves on by itself while the list is open", ui.wait_text("Step 3 of 4", 15), ui.screen_text())
+        check("it moves on by itself while the list is open", ui.wait_text("Step 4 of 5", 15), ui.screen_text())
         ui.shot("w2-moved-on")
 
         ui.tap_text("Is the shed roof fixed?")

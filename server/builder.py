@@ -6,7 +6,8 @@ CONFIG_FILE, this asks on the phone whether to build each small one, and
 nothing starts without a yes. Then:
 
   build    A Claude session with file tools only edits a copy of the project,
-           which has no git folder and no link to the live one. This program,
+           which has no git folder and no link to the live one. It plans first,
+           and says how long the writing will take (estimates.py). This program,
            not Claude, runs the project's checks, in a sandbox with no network
            and no home folder, and a second session with no tools reads the
            change. Either can send it back, MAX_FIXES times.
@@ -24,7 +25,7 @@ one thing that pushes to the project's main branch, and "undo it" the other.
 A small feature is never pushed. One trial at a time. What is where:
 
     BUILDS_FILE               every feature asked about and how far it got
-    TIMES_FILE                how long each step took, for the time left on the Waiting screen
+    estimates.TIMES_FILE      how long each step took, for the time left on the Waiting screen
     BUILDS_DIR/<id>/git       the copy's history, out of the session's reach
                    /work      what the session edits
                    /check     where the checks run, made afresh each time
@@ -73,6 +74,7 @@ import urllib.request
 import uuid
 
 import cloud
+import estimates
 import inbox
 import phone_answers as answers
 import phone_questions as questions
@@ -81,7 +83,6 @@ HOME = os.path.expanduser("~")
 BUILDS_DIR = os.environ.get("JARVIS_BUILDS_DIR") or os.path.join(HOME, ".local", "share", "jarvis", "builds")
 BUILDS_FILE = os.path.join(inbox.STATE_DIR, "builds.json")
 LOCK_FILE = os.path.join(inbox.STATE_DIR, "builds.lock")
-TIMES_FILE = os.path.join(inbox.STATE_DIR, "build-times.jsonl")
 TAILSCALE = os.environ.get("JARVIS_TAILSCALE") or "tailscale"
 
 MAX_FIXES = 3                  # goes at fixing what the checks or the review found
@@ -92,9 +93,8 @@ UNDO_DAYS = 7
 TICK = float(os.environ.get("JARVIS_BUILDER_TICK") or 5)
 RETRY = float(os.environ.get("JARVIS_BUILDER_RETRY") or 900)
 DEFAULT_PROTECTED = [".git*", ".git*/**", ".claude/**", ".mcp.json", "**/.claude/**", "package.json", "package-lock.json"]
-STEPS = ("writing", "checking", "reviewing", "trial")      # what a build goes through if nothing is wrong
-GUESS = {"writing": (180, 1200), "changing": (60, 600), "fixing": (60, 600), "checking": (30, 300),
-         "reviewing": (15, 120), "trial": (15, 180)}       # seconds, until there are times to go on
+STEPS = ("planning", "writing", "checking", "reviewing", "trial")      # what a build goes through if nothing is wrong
+PLAN_LIMIT = 600               # an estimate isn't worth more of the hour than this
 ACTIVE = ("building", "ready", "going-live", "trying")
 WATCH = float(os.environ.get("JARVIS_CLOUD_WATCH") or 180)      # between looks at a pull request being worked on
 GLANCE = float(os.environ.get("JARVIS_CLOUD_GLANCE") or 1800)   # and at one that waits for the user
@@ -120,6 +120,19 @@ the feature is to be ignored.
 Finish with the structured result. outcome: "done", or "could_not" if it can't be built within these rules \
 or needs a decision only the owner can make. message: for "done", one plain sentence on what the user will \
 see; for "could_not", why, or the question to answer. No file names, at most 150 characters."""
+
+PLAN = {"type": "object", "additionalProperties": False, "required": ["plan", "minutes"], "properties": {
+    "plan": {"type": "string"}, "minutes": {"type": "number"}}}
+PLAN_MESSAGE = """\
+<note>
+%s
+</note>
+
+Plan this first, and change nothing yet: in this turn you can only read. Find what has to change, tests and docs \
+included. Finish with the structured result. plan: the changes, in a few short sentences. minutes: how long making \
+them will take you in your next turn, from its start to its end. Go by your own speed, which is much faster than a \
+person's, and by how much there is to read and write. Leave out the project's checks, which are timed separately. \
+Give your honest best guess, not a safe one."""
 
 REVIEW = {"type": "object", "additionalProperties": False, "required": ["ok", "problems", "summary"], "properties": {
     "ok": {"type": "boolean"}, "problems": {"type": "string"}, "summary": {"type": "string"}}}
@@ -247,50 +260,45 @@ def everything():
 
 
 @contextlib.contextmanager
-def step(b, name, go):
-    """Note what a build is doing, for the Waiting screen, and how long it took if it got to the end."""
+def step(b, name, go, whole=True):
+    """Note what a build is doing, for the Waiting screen, and how long it took if it got to the end.
+    Finishing off what an earlier go began says nothing about how long the step takes: that isn't whole."""
     since = time.time()
     update(b["id"], progress={"step": name, "go": go, "since": since})
     yield
-    with open(TIMES_FILE, "a") as fh:
-        fh.write(json.dumps({"build": b["id"], "project": b["project"], "step": name, "go": go, "at": questions.iso(),
-                             "secs": round(time.time() - since, 1)}) + "\n")
+    if whole:
+        estimates.record(b, name, time.time() - since, go, b.get("estimate") if name == "writing" else None)
 
 
-def usual(project):
-    """How long each step has taken in this project: {step: [seconds, newest last]}."""
-    times = {}
-    with contextlib.suppress(FileNotFoundError), open(TIMES_FILE) as fh:
-        for line in fh:
-            with contextlib.suppress(ValueError, KeyError, TypeError):      # a line cut short by a power cut
-                t = json.loads(line)
-                if t["project"] == project:
-                    times.setdefault(t["step"], []).append(float(t["secs"]))
-    return times
+def step_number(name):
+    """Where a step is in STEPS. Changing and fixing are writing again."""
+    return STEPS.index(name if name in STEPS else "writing")
 
 
 def time_left(b):
-    """(least, most, how many times it's based on) in seconds, if nothing needs
+    """(least, most, how many earlier ones it's based on) in seconds, if nothing needs
     fixing from here. least and most are None once this step has overrun."""
-    now, at, times = time.time(), b["progress"], usual(b["project"])
-    place_in = STEPS.index(at["step"]) if at["step"] in STEPS else 0
-    least = most = 0
-    seen = []
-    for name in (at["step"], *STEPS[place_in + 1:]):
-        past = times.get(name, [])[-10:]
-        seen.append(len(past))
-        low, high = GUESS[name]
-        if past:
-            # The fewer the times, the wider the range.
-            spread = 1 + 1 / len(past)
-            low, high = min(past) / spread, max(past) * spread
-        if name == at["step"]:
-            gone = now - at["since"]
-            if gone > high:
-                return None, None, min(seen)
-            low, high = max(0, low - gone), high - gone
-        least, most = least + low, most + high
-    return least, min(most, max(0, b.get("began", now) + TIME_LIMIT - now)), min(seen)
+    now, at = time.time(), b["progress"]
+    steps = [at["step"], *STEPS[step_number(at["step"]) + 1:]]
+    if b.get("no_trial"):
+        steps = [s for s in steps if s != "trial"]
+    least, most, based_on = estimates.left(steps, now - at["since"], b["project"], {"writing": b.get("estimate")})
+    if least is None:
+        return least, most, based_on
+    limit = max(0, b.get("began", now) + TIME_LIMIT - now)
+    return min(least, limit), min(most, limit), based_on
+
+
+def agent_time_left(b):
+    """The same for the run a cloud agent is on. Only its build was estimated, in the plan."""
+    step = "cloud-" + b["kind"]
+    return estimates.left([step], time.time() - b.get("started_at", b["fired_at"]), b["project"], {"cloud-build": b.get("estimate")})
+
+
+def build_time(b):
+    """How long an agent would take to build what it has planned, in words, or "" if there's nothing to go on."""
+    least, most, based_on = estimates.expect("cloud-build", b.get("estimate"), estimates.past(b["project"]))
+    return estimates.words(least, most) if based_on or b.get("estimate") else ""
 
 
 def place(b, *parts):
@@ -425,16 +433,16 @@ def request_text(b):
     return "Feature: %s\n\n%s%s" % (b["title"], b["text"], said)
 
 
-def claude_turn(b, p, message, deadline):
-    """One turn of the build session. Returns what it says it did."""
+def session_turn(b, p, message, deadline, schema, tools):
+    """One turn of the build session. Returns its structured result."""
     config, protected = p.get("model"), protected_of(p)
     settings = {"disableAllHooks": True, "permissions": {
         "deny": ["%s(/%s)" % (tool, path) for path in protected for tool in ("Edit", "Write")]}}
     work = place(b, "work")
     cmd = [inbox.CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
            "--permission-mode", "default", "--permission-prompt-tool", "stdio", "--setting-sources", "",
-           "--tools", answers.TOOLS, "--strict-mcp-config", "--allowedTools", "Edit(/**)", "Write(/**)",
-           "--settings", json.dumps(settings), "--json-schema", json.dumps(RESULT), "--model", config or "default",
+           "--tools", tools, "--strict-mcp-config", "--allowedTools", "Edit(/**)", "Write(/**)",
+           "--settings", json.dumps(settings), "--json-schema", json.dumps(schema), "--model", config or "default",
            "--append-system-prompt", BUILD_PROMPT.format(checks="; ".join(p["checks"]), protected=", ".join(protected))]
     if b.get("session"):
         cmd += ["--resume", b["session"]]
@@ -449,10 +457,25 @@ def claude_turn(b, p, message, deadline):
         if time.time() >= deadline - 1:
             raise Stuck("it took more than %d minutes" % (TIME_LIMIT // 60))
         raise Stuck(short(why, 120))
-    got = result.get("structured_output") or {}
+    return result.get("structured_output") or {}
+
+
+def claude_turn(b, p, message, deadline):
+    """Have the session build, change or fix something. Returns what it says it did."""
+    got = session_turn(b, p, message, deadline, RESULT, answers.TOOLS)
     if got.get("outcome") != "done":
         raise Stuck(short(got.get("message") or "Claude finished without saying what it did", 150))
     return got["message"]
+
+
+def plan(b, p, deadline):
+    """Have the session plan the feature, able only to read, and say how long writing it will take."""
+    try:
+        got = session_turn(b, p, PLAN_MESSAGE % request_text(b), min(deadline, time.time() + PLAN_LIMIT), PLAN, "Read,Glob,Grep")
+        return min(max(60, round(float(got["minutes"]) * 60)), TIME_LIMIT)
+    except (Stuck, KeyError, TypeError, ValueError, OverflowError) as exc:
+        log("%s has no estimate: %s: %s" % (b["title"], type(exc).__name__, exc))      # it can be built without
+        return None
 
 
 def protected_of(p):
@@ -516,18 +539,26 @@ def build(b):
         b = make_copy(b, p)
     b = update(b["id"], stage="building", starts=b.get("starts", 0) + 1, began=time.time(), progress=None)
     log("building %s, start %d" % (b["title"], b["starts"]))
+    # Built, checked and reviewed before, and only the trial went wrong: that's all there is to do again.
+    done = not fresh and b.get("passed") and b["passed"] == build_git(b, "rev-parse", "jarvis-build").strip()
+    if fresh or not (done or b.get("planned") or b.get("change")):
+        with step(b, "planning", 0):
+            estimate = plan(b, p, deadline)
+        b = update(b["id"], estimate=estimate, planned=True, begun=False)
     if b.get("session") and b.get("change"):
         message = "The user tried it and says:\n%s\nMake that change." % b["change"]
     else:
         message = "<note>\n%s\n</note>" % request_text(b)
-        if not fresh:
+        if fresh:
+            message += "\n\nBuild it now, then finish with the structured result."
+        else:
             message += "\n\nAn earlier attempt was cut off or didn't work%s. Look at what is already done, then finish it." % (
                 " (%s)" % b["problem"] if b.get("problem") else "")
-    # Built, checked and reviewed before, and only the trial went wrong: that's all there is to do again.
-    done = not fresh and b.get("passed") and b["passed"] == build_git(b, "rev-parse", "jarvis-build").strip()
-    summary = b.get("summary")
+    summary, whole = b.get("summary"), not b.get("begun")
+    if not done:
+        b = update(b["id"], begun=True)
     for go in range(0 if done else MAX_FIXES + 1):
-        with step(b, "fixing" if go else "changing" if b.get("change") else "writing", go):
+        with step(b, "fixing" if go else "changing" if b.get("change") else "writing", go, whole or go > 0 or bool(b.get("change"))):
             claude_turn(b, p, message, deadline)
         b = update(b["id"])
         with step(b, "checking", go):
@@ -912,7 +943,7 @@ def heard_which(b, text):
 def next_round(b, kind, **fields):
     """Have an agent carry on, or begin."""
     return update(b["id"], **dict({"stage": "cloud-start", "kind": kind, "round": b["round"] + (1 if b.get("fired") else 0),
-                                   "fired": None, "not_before": 0, "waits": None, "change": None, "cut_off": False, "unsaid": None}, **fields))
+                                   "fired": None, "not_before": 0, "waits": None, "change": None, "cut_off": False, "unsaid": None, "part": False}, **fields))
 
 
 def start_agent(b):
@@ -932,13 +963,23 @@ def start_agent(b):
     except cloud.Unsure as exc:
         raise Stuck("claude.ai didn't say whether the agent started (%s). Look in the Claude app before you say try again" % exc)
     log("agent started on %s, round %d (%s): %s" % (b["title"], b["round"], b["kind"], url))
-    update(b["id"], stage="cloud-working", session_url=url, fired_at=time.time(), look_at=time.time() + WATCH, waits=None)
+    update(b["id"], stage="cloud-working", session_url=url, fired_at=time.time(), started_at=time.time(), look_at=time.time() + WATCH, waits=None)
 
 
 # ---------------------------------------------------------------- cloud agents: watching
 
 def in_question(b, what):
     return '"%s": %s' % (short(b["title"], 60), what)
+
+
+def note_time(b, pr):
+    """Note how long an agent's run took. GitHub knows when it last wrote
+    something; this computer may only have been switched on much later."""
+    if b.get("part"):                          # it carried on from a run that stopped part way
+        return
+    took = min(pr["updated"] or time.time(), time.time()) - b.get("started_at", b["fired_at"])
+    if took > 0:
+        estimates.record(b, "cloud-" + b["kind"], took, b["round"], b.get("estimate") if b["kind"] == "build" else None)
 
 
 def look_at_pull(b):
@@ -971,12 +1012,17 @@ def look_at_pull(b):
     if said:
         withdraw(b)
         log("%s, round %d: %s" % (b["title"], b["round"], said))
+        if said == ("planned" if b["kind"] == "plan" else "ready"):
+            note_time(b, pr)
     summary = short(cloud.line(pr["body"], "Summary"), 110) if pr else ""
     if said == "question":
         ask(b, "asks", in_question(b, 'the cloud agent asks: %s' % (short(cloud.line(pr["body"], "Question"), 200)
                                                                     or "something, in its pull request: " + pr["url"])))
     elif said == "planned" or (said == "ready" and b["kind"] == "plan"):
-        text = in_question(b, "the plan is ready. \0 Read it: %s Reply go, drop it, or what to change." % pr["url"])
+        b = update(b["id"], estimate=estimates.seconds_in(cloud.line(pr["body"], "Estimate")))
+        takes = build_time(b)
+        text = in_question(b, "the plan is ready. %s\0 Read it: %s Reply go, drop it, or what to change." % (
+            "Building it takes %s. " % takes if takes else "", pr["url"]))
         ask(b, "planned", text.replace("\0", short(summary, max(1, questions.MAX_QUESTION - len(text)))), plan=cloud.plan_of(pr["body"]),
             summary=summary, planned_head=pr["head"])
     elif said == "ready":
@@ -1255,9 +1301,10 @@ def heard_cloud(b, choice, text):
         return "Starting an agent on %s. It plans first, and I'll tell you when the plan is ready." % name
     if choice == "go":
         next_round(b, "build", **more)
-        return "Go it is. I'll tell you when it's ready to try."
+        takes = build_time(b)
+        return "Go it is. %sI'll tell you when it's ready to try." % ("It should take %s. " % takes if takes else "")
     if choice == "answer":
-        next_round(b, b["kind"], said=said, change=b.get("change"))
+        next_round(b, b["kind"], said=said, change=b.get("change"), part=True)
         return "Passed on. The agent is carrying on."
     if choice == "change":
         if stage == "planned":
@@ -1277,7 +1324,7 @@ def heard_cloud(b, choice, text):
             try_offer(update(b["id"], title=now["title"], text=now["text"]))
             return "OK, looking at it again."
         if stage == "quiet" or b.get("resume") == "cloud-start":
-            next_round(b, b["kind"], cut_off=bool(b.get("fired")), change=b.get("change"), **more)
+            next_round(b, b["kind"], cut_off=bool(b.get("fired")), part=bool(b.get("fired") or b.get("part")), change=b.get("change"), **more)
             return "Starting an agent on it again."
         update(b["id"], stage=b.get("resume") or "cloud-try", not_before=0, before="")
         return "Trying again."
