@@ -124,6 +124,15 @@ def features(base=None):
     return out[:MOST]
 
 
+def switch():
+    """The inbox's pause switch, and the words under it."""
+    since = inbox.paused()
+    if since is None:
+        return {"paused": False, "label": "On. Checks for new notes every hour"}
+    when = time.strftime(" since %a %-d %b, %H:%M", time.localtime(questions.epoch(since))) if since else ""
+    return {"paused": True, "label": "Paused%s. Notes stay in Drive until you switch it on" % when}
+
+
 def notes():
     out = []
     apps = inbox.config()["apps"]
@@ -165,4 +174,5 @@ def view(base=None):
             out[name] = part()
         except (inbox.InboxError, OSError, ValueError) as exc:
             out["trouble"] = str(exc)
+    out["inbox"] = switch()                # {"paused": bool, "label": the words under it}
     return out

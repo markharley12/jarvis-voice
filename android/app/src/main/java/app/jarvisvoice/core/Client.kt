@@ -211,6 +211,9 @@ class Client(base: String) {
     /** Read the inbox now. Returns what was found, in words. Takes a few seconds, more with several new notes. */
     fun checkInbox(): String = postJson("/api/waiting/check", JSONObject(), 300_000).optString("message")
 
+    /** Pause the inbox, or switch it back on (v0.14). */
+    fun pauseInbox(on: Boolean) { postJson("/api/waiting/pause", JSONObject().put("paused", on), 20_000) }
+
     /** Diagnostics: one "client:" line in the server's journal. Never throws. */
     fun log(event: String, fields: Map<String, Any?> = emptyMap()) {
         try {

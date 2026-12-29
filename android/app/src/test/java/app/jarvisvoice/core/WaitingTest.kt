@@ -22,6 +22,13 @@ class WaitingTest {
         assertEquals(2 to 4, b.features.single().let { it.step to it.steps })
     }
 
+    @Test fun `the inbox switch is read, and an older server has none`() {
+        fun inbox(more: String) = Waiting.parse("""{"notes": [], "features": []$more}""").inbox
+        assertEquals(Waiting.Inbox(true, "Paused"), inbox(""", "inbox": {"paused": true, "label": "Paused"}"""))
+        assertEquals(false, inbox(""", "inbox": {"paused": false, "label": "On"}""")!!.paused)
+        assertNull(inbox(""))
+    }
+
     @Test fun `nothing yet is empty, and rubbish is an error`() {
         assertTrue(Waiting.parse("").features.isEmpty())
         for (bad in listOf("<html>", "{}")) assertThrows(JSONException::class.java) { Waiting.parse(bad) }
