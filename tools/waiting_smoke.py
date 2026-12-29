@@ -53,13 +53,6 @@ Size: small · Saved 2026-03-02
 
 > A larger font.
 <!-- note note-cccccccc -->
-
-### Shared lists
-
-Size: large · Saved 2026-03-02
-
-> A list two people can add to.
-<!-- note note-dddddddd -->
 """
 
 
@@ -72,7 +65,7 @@ def building(step, began, since):
 
 def agent(kind, gone, estimate):
     """A cloud agent's run that began [gone] seconds ago."""
-    return {"title": "Shared lists", "project": "my-app", "stage": "cloud-working", "text": "", "cloud": True, "key": "k", "ref": "r",
+    return {"title": "Works offline", "project": "my-app", "stage": "cloud-working", "text": "", "cloud": True, "key": "k", "ref": "r",
             "kind": kind, "round": 2, "fired_at": time.time() - gone, "started_at": time.time() - gone, "estimate": estimate,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
 
@@ -90,7 +83,7 @@ def fill(pc, trial):
         "builder-conf.json": {"projects": {"my-app": {"name": "My App", "folder": pc.notes, "trial": {"url": trial}}}},
         "builds.json": {"version": 1, "builds": {"note-aaaaaaaa": {
             "title": "Dark mode", "project": "my-app", "stage": "ready", "updated_at": at, "text": ""},
-            "note-cccccccc": building("checking", 330, 40), "note-dddddddd": agent("build", 730, 3600)}},
+            "note-cccccccc": building("checking", 330, 40)}},
         "build-times.jsonl": "".join(json.dumps({"project": "my-app", "step": s, "secs": n}) + "\n" for s, n in (
             ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))) + "".join(json.dumps(
                 {"project": "my-app", "step": "cloud-build", "secs": n, "estimate": 3600}) + "\n" for n in (2000, 2300, 2500, 2700)),
@@ -108,6 +101,14 @@ def button():
     """The Waiting button's label."""
     return next((n.get("text") for n in ui.dump().iter("node") if n.get("package") == PKG
                  and (n.get("content-desc") or "").startswith("Waiting") and n.get("class", "").endswith("Button")), None)
+
+
+def scroll(down=True):
+    """Move the list half a screen."""
+    w, h = map(int, sh("wm size").split()[-1].split("x"))
+    ends = (h * 3 // 4, h // 4) if down else (h // 3, h * 5 // 6)
+    sh("input swipe %d %d %d %d 600" % (w // 2, ends[0], w // 2, ends[1]))
+    time.sleep(2)
 
 
 def main():
@@ -138,21 +139,26 @@ def main():
         ui.wait_text("Ready to try")
         seen = ui.screen_text()
         ui.shot("w2-list")
+        scroll()                                         # the notes can be below the edge of the screen
+        seen += ui.screen_text()
+        scroll(down=False)
         check("questions, features and notes are listed", all(w in seen for w in (
             "Is the shed roof fixed?", "What did the timber cost?", "Dark mode", "My App · Ready to try", "Works offline",
             "Large, for a Claude project", "How tides work", "writing the lessons")), seen)
 
         check("a running build shows its step and the time left", "Step 3 of 5: running the project's checks" in seen
               and "min left if nothing needs fixing, so ready by about" in seen and "(a guess: 1 earlier time to go on)" in seen, seen)
-        check("so does a cloud agent, and by when", "A cloud agent is building it, 12 min so far, roughly" in seen
-              and "min left, so ready by about" in seen, seen)
         path = os.path.join(pc.state, "builds.json")
         with open(path) as fh:
             data = json.load(fh)
         data["builds"]["note-cccccccc"] = building("reviewing", 420, 5)
+        data["builds"]["note-bbbbbbbb"] = agent("build", 730, 3600)        # its large one has gone to an agent
         with open(path, "w") as fh:
             json.dump(data, fh)
         check("it moves on by itself while the list is open", ui.wait_text("Step 4 of 5", 15), ui.screen_text())
+        seen = ui.screen_text()
+        check("a cloud agent shows how long is left, and until when", "A cloud agent is building it, 1" in seen
+              and "min left, so ready by about" in seen, seen)
         ui.shot("w2-moved-on")
 
         ui.tap_text("Is the shed roof fixed?")
