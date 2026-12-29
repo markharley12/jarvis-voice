@@ -279,6 +279,28 @@ def test_cloud_which_project_and_no():
         box.asked("It looks small. Shall I build it?")
 
 
+def test_cloud_while_the_inbox_is_paused():
+    """The Inbox switch keeps new notes in Drive. What was queued before goes on, and the Waiting screen shows both."""
+    def switch(word):
+        subprocess.run([sys.executable, os.path.join(SERVER, "inbox.py"), word], env=box.env, check=True, capture_output=True)
+
+    with cloudbox(start=False) as box:
+        switch("pause")
+        box.start()
+        box.reply("Start a cloud agent", "yes")
+        box.fires(1)
+        got, spoken = box.view()
+        assert got["inbox"]["paused"] and got["inbox"]["label"].startswith("Paused since ") and got["trouble"] is None, got
+        assert got["features"][0]["label"].startswith("A cloud agent is planning it") and got["features"][0]["link"] == SESSION % 1, got
+        assert "A cloud agent is planning it" in spoken, spoken
+        box.agent("planned")
+        box.reply("the plan is ready", "go")
+        box.fires(2)
+        switch("resume")
+        got = box.view()[0]
+        assert not got["inbox"]["paused"] and got["features"][0]["state"] == "building", got
+
+
 def test_cloud_shows_what_it_sends():
     """The exact text is a tap away; private things in it are pointed out, and a key stops it."""
     with cloudbox(big=False, start=False) as box:

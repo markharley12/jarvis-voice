@@ -213,6 +213,7 @@ inbox" all do nothing: new notes stay in Drive, notes already read aren't
 handed over, and Jarvis stops asking apps how theirs are getting on. A check
 that is already running stops at its next note. The pause holds when the
 computer restarts. Switching the inbox back on in the app checks it at once.
+Features already in the queue, builds and cloud agents carry on.
 
 **What the reading session may do.** Search and read in Drive, nothing else: no
 shell, web or files, and nothing in Drive is changed or deleted. The script,
