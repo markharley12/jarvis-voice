@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 
 /**
@@ -272,6 +273,21 @@ class Sheet(private val a: Activity, title: String, subtitle: String? = null, ba
         }
         add(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = px(8) })
         return card
+    }
+
+    /** A card like [row] with a switch on the right. Tapping either turns it, once: the sheet is filled again with the outcome. */
+    fun switchRow(title: String, subtitle: String, on: Boolean, icon: String, accent: Int, onChange: (Boolean) -> Unit) {
+        val card = row(title, subtitle, icon = icon, accent = accent)
+        val switch = Switch(a).apply {
+            isChecked = on
+            contentDescription = title
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = ColorStateList(states, intArrayOf(Palette.CYAN, Palette.MUTED))
+            trackTintList = ColorStateList(states, intArrayOf(Palette.alpha(Palette.CYAN, 120), Palette.LINE))
+            setOnCheckedChangeListener { v, now -> v.isEnabled = false; card.isClickable = false; onChange(now) }
+        }
+        card.setOnClickListener { switch.toggle() }
+        card.addView(switch, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = px(10) })
     }
 
     /** A row of equal tiles: an icon over a short label, for the main actions of a sheet. */

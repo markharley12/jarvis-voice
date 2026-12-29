@@ -1782,7 +1782,8 @@ def run_command(command, emit):
             update_state(lambda s: s.__setitem__("approval", arg))
             speaker.say("Approval level %d. %s" % (arg, APPROVAL_SPOKEN[arg]))
         elif name == "inbox":
-            speaker.say("Checking your inbox.")
+            if inbox.paused() is None:
+                speaker.say("Checking your inbox.")
             try:
                 news, trouble = inbox.check()
                 speaker.say(" ".join(news + trouble) or "Nothing new. A note saved in the last few minutes may not show yet.")
@@ -2011,6 +2012,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"message": " ".join(short(t, 300) for t in news + trouble) or "Nothing new in the inbox."})
             except (inbox.InboxError, OSError) as exc:
                 self._json(502, {"error": "Couldn't check the inbox: %s" % exc})
+        elif path.endswith("/api/waiting/pause"):
+            # The switch on the app's Waiting screen. It stops every kind of check: see inbox.py.
+            try:
+                on = json.loads(body or b"{}")["paused"]
+                if not isinstance(on, bool):
+                    raise ValueError("paused must be true or false")
+            except (ValueError, KeyError, TypeError) as exc:
+                self._json(400, {"error": "bad request: %s" % exc})
+                return
+            try:
+                inbox.set_paused(on)
+                self._json(200, waiting.switch())
+            except OSError as exc:
+                self._json(500, {"error": "Couldn't save that: %s" % exc})
         elif path.endswith("/api/chats/compact"):
             self._compact()
         elif path.endswith(("/api/settings", "/api/chats/open", "/api/chats/rename")):

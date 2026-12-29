@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The app's Waiting screen on the emulator, with the PC on and off.
 
-    python3 tools/waiting_smoke.py          # about 2 minutes
+    python3 tools/waiting_smoke.py          # about 3 minutes
     python3 tools/waiting_smoke.py --keep   # leave the emulator running
 
 Uses the emulator only, never a connected phone. The server is a throwaway one
@@ -14,7 +14,9 @@ assembleDebug, without -Pphone).
   3. a question can be answered there, and the count goes down
   4. with the PC off: the last list, when it's from, and an answer is kept
   5. the PC comes back: the answer is sent
-  6. a feature that's ready to try opens its trial
+  6. the Inbox switch pauses the inbox, "Check inbox" then says so, and
+     switching it back on checks at once
+  7. a feature that's ready to try opens its trial
 """
 import json
 import os
@@ -173,6 +175,17 @@ def main():
         ok = qs.wait(lambda: "Waiting for My Courses" in ui.screen_text(), 20)      # nothing answers at its address
         check("Check inbox says what happened", ok is not None, ui.screen_text()[:200])
         ui.shot("w5-inbox")
+        mark = os.path.join(pc.state, "inbox-paused")
+        ui.tap(ui.find(ui.dump(), **{"content-desc": "Inbox", "package": PKG}))
+        ok = ui.wait_text("Paused since", 10)
+        ui.shot("w5-paused")
+        check("the switch pauses the inbox, and the screen says so", ok and os.path.exists(mark), ui.screen_text()[:200])
+        ui.tap_text("Check inbox")
+        check("Check inbox says it's paused", ui.wait_text("The inbox is paused", 15), ui.screen_text()[:200])
+        ui.tap(ui.find(ui.dump(), **{"content-desc": "Inbox", "package": PKG}))
+        ok = qs.wait(lambda: "The inbox is paused" not in ui.screen_text() and "Waiting for My Courses" in ui.screen_text(), 20)
+        check("switched back on, it checks at once", ok is not None and "Checks for new notes" in ui.screen_text() and not os.path.exists(mark),
+              ui.screen_text()[:200])
         ui.tap_text("Dark mode")
         time.sleep(2)
         ui.shot("w6-trial")

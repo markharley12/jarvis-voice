@@ -203,6 +203,14 @@ two minutes after the computer starts and every hour. `list`, `as` (correct a
 note's kind) and `retry` are the other commands. To check at once, say "check my
 inbox" to Jarvis. Drive can take a few minutes to show a new note.
 
+**To pause it**, use the **Inbox** switch at the top of the app's
+[Waiting screen](#seeing-whats-waiting), or `server/inbox.py pause` and
+`resume`. While it is paused, the hourly check, **Check inbox** and "check my
+inbox" all do nothing: new notes stay in Drive, notes already read aren't
+handed over, and Jarvis stops asking apps how theirs are getting on. A check
+that is already running stops at its next note. The pause holds when the
+computer restarts. Switching the inbox back on in the app checks it at once.
+
 **What the reading session may do.** Search and read in Drive, nothing else: no
 shell, web or files, and nothing in Drive is changed or deleted. The script,
 not a session, writes the feature queue. Notes that
@@ -247,7 +255,8 @@ opens its trial with a tap. One being built shows which of its four steps it's
 on, how long it has been going and roughly how long is left, worked out from
 how long past builds in that project took. The list keeps itself up to date
 while it's open. **Check inbox** reads the inbox straight away
-instead of waiting for the hourly check.
+instead of waiting for the hourly check. The **Inbox** switch at the top
+[pauses both](#inbox).
 
 With the computer off, the questions still come from the phone's own copy and
 can be answered. The rest is the last list the phone fetched, with its time.

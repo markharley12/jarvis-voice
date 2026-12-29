@@ -21,6 +21,12 @@ has a shell, the web, or a way to write anything.
     inbox.py list           # every note and where it got to
     inbox.py as ID KIND     # correct a note's kind, e.g. "as 1AbC course"
     inbox.py retry ID       # hand a failed note over again
+    inbox.py pause          # leave everything where it is until "resume"
+    inbox.py resume         # the next check picks up what was saved meanwhile
+
+The app's Waiting screen has a switch for the last two. The pause is a file in
+the state folder, so it holds when the computer restarts, and every check looks
+at it: the timer keeps running, and its checks do nothing.
 
 The settings are in CONFIG_FILE, outside the repo because they are personal:
 
@@ -52,6 +58,7 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("VOICE_AGENT_STATE_DIR") or os.path.join(HOME, ".claude", "voice-agent")
 INBOX_FILE = os.path.join(STATE_DIR, "inbox.json")
 LOCK_FILE = os.path.join(STATE_DIR, "inbox.lock")
+PAUSE_FILE = os.path.join(STATE_DIR, "inbox-paused")     # there while paused; says since when
 CONFIG_FILE = os.environ.get("JARVIS_INBOX_CONFIG") or os.path.join(HOME, ".config", "jarvis", "inbox.json")
 BUILDER_FILE = os.environ.get("JARVIS_BUILDER_CONFIG") or os.path.join(HOME, ".config", "jarvis", "builder.json")
 CLAUDE = os.environ.get("VOICE_AGENT_CLAUDE") or os.path.join(HOME, ".local", "bin", "claude")
@@ -177,6 +184,31 @@ def save(data):
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, INBOX_FILE)
+
+
+def paused():
+    """Since when the inbox is paused ("" if that can't be read), or None if it isn't."""
+    try:
+        with open(PAUSE_FILE, encoding="utf-8", errors="replace") as fh:
+            since = fh.read(100).strip()
+    except FileNotFoundError:
+        return None
+    try:
+        questions.epoch(since)
+        return since
+    except ValueError:
+        return ""                          # paused all the same: checking by mistake can't be taken back
+
+
+def set_paused(on):
+    """Pause or resume. Not under the lock: a check that is running sees it and stops at its next note."""
+    if not on:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(PAUSE_FILE)
+    elif paused() is None:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with os.fdopen(os.open(PAUSE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            fh.write(now() + "\n")
 
 
 @contextlib.contextmanager
@@ -480,6 +512,8 @@ def take_in(data, conf, news):
     for file_id, title in list_notes(conf["folder"]):
         if file_id in data["notes"]:
             continue
+        if paused() is not None:
+            break
         try:
             text = read_note(file_id).strip()
             note = {"title": label(text, "Topic") or title, "kind": "unsure", "status": "kept", "text": text, "tries": 0,
@@ -503,6 +537,8 @@ def take_in(data, conf, news):
 def check():
     """Read what is new and hand over what is waiting, even if Drive can't be
     read just now. Returns what happened and what went wrong, as sentences."""
+    if paused() is not None:
+        return ["The inbox is paused, so it wasn't checked. Notes stay in Drive until you switch it back on."], []
     conf, news = config(), []
     with locked():
         data = load()
@@ -511,6 +547,9 @@ def check():
         except InboxError as exc:
             trouble = [str(exc)]
         for file_id, note in data["notes"].items():
+            if paused() is not None:
+                news.append("The inbox was paused, so the check stopped there.")
+                break
             if note["kind"] == "feature" and note["status"] == "ready" and conf.get("feature_queue"):
                 try:
                     queued = queue_feature(conf["feature_queue"], file_id, note)
@@ -595,12 +634,18 @@ def main():
     p.add_argument("kind", choices=KINDS)
     p = sub.add_parser("retry", help="hand a failed note over again")
     p.add_argument("id")
+    sub.add_parser("pause", help="leave notes in Drive until resumed")
+    sub.add_parser("resume", help="let the next check pick notes up again")
     args = parser.parse_args()
     try:
         if args.command == "run":
             return run()
         if args.command == "list":
             return show()
+        if args.command in ("pause", "resume"):
+            set_paused(args.command == "pause")
+            print("Paused." if args.command == "pause" else "On again. The next check picks up what was saved meanwhile.")
+            return 0
         return change(args.id, getattr(args, "kind", None))
     except InboxError as exc:
         print(exc, file=sys.stderr)

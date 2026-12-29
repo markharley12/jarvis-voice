@@ -1331,7 +1331,8 @@ class Inbox:
 
     def run(self, *args, ok=True):
         self.write("drive.json", {"folder": self.folder, "files": self.files, "trouble": self.trouble})
-        env = dict(os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
+        env = self.env = dict(
+                   os.environ, VOICE_AGENT_STATE_DIR=self.state, VOICE_AGENT_CLAUDE=FAKE_CLAUDE,
                    JARVIS_INBOX_CONFIG=os.path.join(self.state, "conf.json"),
                    JARVIS_BUILDER_CONFIG=os.path.join(self.state, "builder-conf.json"),
                    FAKE_DRIVE=os.path.join(self.state, "drive.json"),
@@ -1476,6 +1477,79 @@ def test_inbox_kind_corrected_by_hand():
         box.run()
         assert len(box.posts) == 1
         assert "already been passed on" in box.run("as", "note-aaaaaaaa", "idea", ok=False)
+
+
+def test_inbox_paused():
+    """Paused, a check does nothing at all, however often the timer runs it.
+    Resumed, it picks up what was saved meanwhile. Before this, pausing meant
+    stopping the timer by hand, and "check my inbox" still ran (28 Dec)."""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.http_error = 503
+        box.run()                              # read, but the app couldn't take it
+        box.http_error = None
+        before, calls, posts = box.notes(), len(box.calls()), len(box.posts)
+        box.add("note-bbbbbbbb", COURSE)
+        box.run("pause")
+        mark = os.path.join(box.state, "inbox-paused")
+        since = open(mark).read()
+        box.run("pause")                       # a second time changes nothing
+        assert open(mark).read() == since and os.stat(mark).st_mode & 0o77 == 0
+        for _ in range(2):
+            assert "paused" in box.run()
+        assert (box.notes(), len(box.calls()), len(box.posts)) == (before, calls, posts)
+        open(mark, "w").close()                # cut off while writing it: still paused
+        assert "paused" in box.run()
+        box.run("resume")
+        box.run("resume")
+        box.run()
+        assert {n["status"] for n in box.notes().values()} == {"sent"} and len(box.notes()) == 2, box.notes()
+
+
+def test_inbox_paused_during_a_check():
+    """A check that is running when the switch is turned stops at its next note, and loses none."""
+    code = """
+import inbox
+read = inbox.read_note
+def then_pause(file_id):
+    text = read(file_id)
+    inbox.set_paused(True)
+    return text
+inbox.read_note = then_pause
+print(inbox.check())"""
+    with inbox() as box:
+        box.add("note-aaaaaaaa", COURSE)
+        box.add("note-bbbbbbbb", COURSE)
+        box.run("list")                        # writes the fake Drive
+        done = subprocess.run([sys.executable, "-c", code], cwd=SCRIPTS, env=box.env, capture_output=True, text=True, check=True)
+        assert "check stopped there" in done.stdout, done.stdout
+        assert [n["status"] for n in box.notes().values()] == ["ready"] and not box.posts
+        box.run("resume")
+        box.run()
+        assert len(box.posts) == 2, box.posts
+
+
+def test_inbox_switch(srv):
+    """The Waiting screen's switch stops the button and the voice command too, and says so."""
+    def switch(body):
+        return srv.post("/voice/api/waiting/pause", json.dumps(body).encode())
+
+    def shown():
+        return srv.get_private("/voice/api/waiting")[1]["inbox"]
+
+    assert shown() == {"paused": False, "label": "On. Checks for new notes every hour"}
+    for bad in ({}, {"paused": "false"}, {"paused": 1}):
+        assert switch(bad)[0] == 400, bad
+    assert shown()["paused"] is False
+    try:
+        code, said = switch({"paused": True})
+        assert code == 200 and said["label"].startswith("Paused since ") and said == shown(), said
+        assert "The inbox is paused" in srv.post("/voice/api/waiting/check")[1]["message"]
+        said = [e["text"] for e in text_turn(srv, "Check my inbox") if e["type"] == "say"]
+        assert said[0].startswith("The inbox is paused") and "Checking" not in " ".join(said), said
+    finally:
+        assert switch({"paused": False}) == (200, {"paused": False, "label": "On. Checks for new notes every hour"})
+    assert "paused" not in srv.post("/voice/api/waiting/check")[1].get("message", "")
 
 
 def test_inbox_checked_by_voice(srv):
