@@ -5,6 +5,7 @@ Phone questions aren't here: the phone has its own copy of those, so it can
 show and answer them with the computer off. The words are chosen here, so new
 stages need no new app.
 """
+import re
 import time
 
 import builder
@@ -93,7 +94,10 @@ def features(base=None):
         p = projects.get((e or {}).get("repo") or b["project"]) or {}
         item = {"id": fid, "title": (e or b)["title"], "project": p.get("name") or (e["repo"] if e else b["project"]),
                 "state": b["stage"] if b else "large" if e["size"] == "large" else "kept", "link": None}
-        if b and not (b["stage"] == "left" and e and e["size"] == "large"):
+        if e and e["elsewhere"] and (not b or b["stage"] == "left"):
+            since = re.search(r"\d.*", e["elsewhere"])
+            item.update(state="building", label="Being built in a project" + (" since " + since[0] if since else ""))
+        elif b and not (b["stage"] == "left" and e and e["size"] == "large"):
             item["label"] = STAGES.get(b["stage"], b["stage"])
             if b["stage"] == "live" and b.get("no_undo"):
                 item["label"] = "Live. It can't be undone by itself now: %s" % builder.BUILT_ON

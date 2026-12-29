@@ -1446,7 +1446,8 @@ def look_at_queue():
     entries = {e["id"]: e for e in inbox.entries(queue_path())}
     known = {b["id"]: b for b in everything()}
     for e in entries.values():
-        if e["id"] in known or not inbox.asked_by_builder(e["repo"], e["size"]):
+        # One being built in a Claude project would have got a second builder (29 Dec 2026).
+        if e["id"] in known or e["elsewhere"] or not inbox.asked_by_builder(e["repo"], e["size"]):
             continue
         if e["size"] != "small":
             offer_entry(e)
@@ -1458,7 +1459,8 @@ def look_at_queue():
     for b in known.values():
         gone = b["id"] not in entries and not b.get("spoken")          # asked for by voice: never in the queue
         smaller = b["stage"] in ("offered", "which") and not gone and not b.get("spoken") and entries[b["id"]]["size"] == "small"
-        if smaller or gone and b["stage"] in ("new", "asked", "queued", "stuck", "left", "offered", "which"):
+        taken = b["stage"] in ("asked", "offered", "which") and not gone and not b.get("spoken") and entries[b["id"]]["elsewhere"]
+        if smaller or taken or gone and b["stage"] in ("new", "asked", "queued", "stuck", "left", "offered", "which"):
             withdraw(b)
             clear(place(b))
             with state() as builds:

@@ -419,8 +419,11 @@ def entries(path):
             mark = re.fullmatch(r"<!-- note ([A-Za-z0-9_-]+) -->", line)
             if mark:
                 text = "\n".join(raw)
+                size = (re.search(r"^Size:.*", text, re.M | re.I) or [""])[0]
                 found.append({"id": mark.group(1), "repo": repo, "title": raw[0][4:].strip(), "raw": text,
-                              "size": (re.search(r"^Size: *(\w+)", text, re.M | re.I) or [None, ""])[1].lower(),
+                              "size": (re.match(r"\w+: *(\w+)", size) or [None, ""])[1].lower(),
+                              # "Size: large · In a project since 2026-03-02": somebody is on it already.
+                              "elsewhere": (re.search(r"\bIn a project\b(?: since (\d{4}-\d\d-\d\d))?", size, re.I) or [None])[0],
                               "text": "\n".join(re.sub("^> ?", "", r) for r in raw[1:-1] if not r.lower().startswith("size:")).strip()})
                 raw = []
     return found

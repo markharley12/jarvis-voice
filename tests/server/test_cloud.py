@@ -330,6 +330,30 @@ def test_cloud_which_project_and_no():
         box.asked("It looks small. Shall I build it?")
 
 
+def test_cloud_not_for_what_is_built_in_a_project():
+    """The queue says somebody is on it: it isn't offered to an agent, and a question already asked is withdrawn (29 Dec 2026)."""
+    with cloudbox(start=False) as box:
+        box.big(nid="note-bbbbbbbb", title="Other thing")
+        text = open(box.queue).read()
+        first, second = text.split("### Other thing")
+        with open(box.queue, "w") as fh:
+            fh.write(first.replace("Size: large", "Size: large · In a project since 2026-03-02") + "### Other thing" + second)
+        box.start()
+        q = box.asked("Start a cloud agent")
+        time.sleep(1)
+        assert "Other thing" in q["asking"] and len(box.store.load()) == 1, box.store.load()
+        got, spoken = box.view()
+        assert {f["title"]: f["label"] for f in got["features"]}["Big thing"] == "Being built in a project since 2026-03-02", got
+        assert "Big thing, for My App: Being built in a project" in spoken, spoken
+        with open(box.queue, "w") as fh:
+            fh.write(text.replace("Size: large", "Size: large · In a project since 2026-03-02"))
+        box.until(lambda: box.store.get(q["id"])["status"] == "cancelled")
+        assert not box.builds() and not box.hub.fired
+        with open(box.queue, "w") as fh:       # and once it no longer is, it's asked about
+            fh.write(text)
+        box.asked("Big thing")
+
+
 def test_cloud_while_the_inbox_is_paused():
     """The Inbox switch keeps new notes in Drive. What was queued before goes on, and the Waiting screen shows both."""
     def switch(word):

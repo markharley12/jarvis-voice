@@ -276,7 +276,8 @@ Ask in either of two ways:
   address, a home folder or an address on your own network in it is pointed out;
   a key stops it.
 
-A repo that isn't set up keeps its feature in the queue. After that you hear from it
+Add `In a project since 2026-03-02` to an entry's `Size:` line if it's already being
+built somewhere else, and Jarvis won't ask about it. A repo that isn't set up keeps its feature in the queue. After that you hear from it
 by phone question: the plan, a question the agent can't settle, "ready to try",
 or that it has gone quiet. **Waiting** shows how far it is, and a tap opens the
 running session, the pull request or the trial. "How are my agents?" reads it out.
