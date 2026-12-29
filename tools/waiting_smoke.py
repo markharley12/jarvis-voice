@@ -10,7 +10,8 @@ assembleDebug, without -Pphone).
 
   1. the button counts the questions that need an answer
   2. it lists questions, features with how far each has got, and notes
-     and what a running build is doing, which keeps itself up to date
+     and what a running build and a cloud agent are doing and when they should
+     be ready, which keeps itself up to date
   3. a question can be answered there, and the count goes down
   4. with the PC off: the last list, when it's from, and an answer is kept
   5. the PC comes back: the answer is sent
@@ -52,6 +53,13 @@ Size: small · Saved 2026-03-02
 
 > A larger font.
 <!-- note note-cccccccc -->
+
+### Shared lists
+
+Size: large · Saved 2026-03-02
+
+> A list two people can add to.
+<!-- note note-dddddddd -->
 """
 
 
@@ -60,6 +68,13 @@ def building(step, began, since):
     return {"title": "Bigger text", "project": "my-app", "stage": "building", "text": "", "starts": 1,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "began": time.time() - began,
             "progress": {"step": step, "go": 0, "since": time.time() - since}}
+
+
+def agent(kind, gone, estimate):
+    """A cloud agent's run that began [gone] seconds ago."""
+    return {"title": "Shared lists", "project": "my-app", "stage": "cloud-working", "text": "", "cloud": True, "key": "k", "ref": "r",
+            "kind": kind, "round": 2, "fired_at": time.time() - gone, "started_at": time.time() - gone, "estimate": estimate,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
 
 
 def fill(pc, trial):
@@ -75,9 +90,10 @@ def fill(pc, trial):
         "builder-conf.json": {"projects": {"my-app": {"name": "My App", "folder": pc.notes, "trial": {"url": trial}}}},
         "builds.json": {"version": 1, "builds": {"note-aaaaaaaa": {
             "title": "Dark mode", "project": "my-app", "stage": "ready", "updated_at": at, "text": ""},
-            "note-cccccccc": building("checking", 330, 40)}},
+            "note-cccccccc": building("checking", 330, 40), "note-dddddddd": agent("build", 730, 3600)}},
         "build-times.jsonl": "".join(json.dumps({"project": "my-app", "step": s, "secs": n}) + "\n" for s, n in (
-            ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))),
+            ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))) + "".join(json.dumps(
+                {"project": "my-app", "step": "cloud-build", "secs": n, "estimate": 3600}) + "\n" for n in (2000, 2300, 2500, 2700)),
         "inbox.json": {"version": 1, "notes": {"n1": note("How tides work", "course", "sent", "writing the lessons"),
                                                "n2": note("Shed shelves", "idea", "kept")}},
     }
@@ -128,6 +144,8 @@ def main():
 
         check("a running build shows its step and the time left", "Step 3 of 5: running the project's checks" in seen
               and "min left if nothing needs fixing, so ready by about" in seen and "(a guess: 1 earlier time to go on)" in seen, seen)
+        check("so does a cloud agent, and by when", "A cloud agent is building it, 12 min so far, roughly" in seen
+              and "min left, so ready by about" in seen, seen)
         path = os.path.join(pc.state, "builds.json")
         with open(path) as fh:
             data = json.load(fh)
