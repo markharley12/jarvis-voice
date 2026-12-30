@@ -218,7 +218,7 @@ def test_cloud_from_queue_to_merged_and_back():
         assert fired["path"].endswith("/trig_test/fire") and fired["headers"]["authorization"] == "Bearer " + TOKEN, fired
         assert fired["headers"]["anthropic-version"] and "Do: plan\nPull request: none yet\nFeature: Big thing" in text and "write it" in text, fired
         got, spoken = box.view()
-        assert got["features"][0]["label"] == "A cloud agent is planning it, just started" and got["features"][0]["link"] == SESSION % 1, got
+        assert got["features"][0]["label"].startswith("A cloud agent is planning it, just started, roughly 2 to 20 min left, so ready by about ") and got["features"][0]["link"] == SESSION % 1, got
         assert "Big thing, for My App: A cloud agent is planning it" in spoken, spoken
 
         box.agent("planned", body="Do it with dots.")
@@ -261,6 +261,57 @@ def test_cloud_from_queue_to_merged_and_back():
         assert all(a is None for _, a in box.hub.calls), "it isn't signed in"
 
 
+def test_cloud_estimate():
+    """The plan says how long building will take. That's in the question and under Waiting, and the next one is corrected by how it went."""
+    def times():
+        with open(box.path("build-times.jsonl")) as fh:
+            return [(t["step"], round(t["secs"], -1), t["estimate"]) for t in map(json.loads, fh) if t["step"].startswith("cloud")]
+
+    def later(secs):
+        """GitHub's time of the agent's last word."""
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + secs))
+
+    def began(secs):
+        """Make the run look as old as this, and say when. The service is off meanwhile."""
+        box.stop()
+        data = json.load(open(box.path("builds.json")))
+        next(iter(data["builds"].values()))["started_at"] = time.time() - secs
+        box.write("builds.json", data)
+
+    with cloudbox() as box:
+        box.reply("Start a cloud agent", "yes")
+        assert "Estimate:" in cloud.PROMPT
+        box.fires(1)
+        # The computer was off for most of an hour after the agent had finished planning.
+        began(3600)
+        box.agent("planned", body="Do it.\n\nEstimate: 40 min", updated_at=later(-3000))
+        box.start()
+        q = box.asked("the plan is ready")
+        assert "Building it takes roughly 20 to 80 min. A big new thing. Read it: " in q["asking"], q["asking"]
+        assert box.build()["plan"] == "Do it." and times() == [("cloud-plan", 600, None)], times()
+        assert box.view()[0]["features"][0]["label"] == "The plan is ready to read. Building it takes roughly 20 to 80 min"
+        assert "It should take roughly 20 to 80 min." in box.reply("the plan is ready", "go")
+        box.fires(2)
+        began(330)
+        got, spoken = box.view()
+        assert "A cloud agent is building it, 5 min so far, roughly 14 to 75 min left, so ready by about" in got["features"][0]["label"], got
+        assert "(a guess: only Claude's own estimate to go on)" in spoken, spoken
+        began(1200)
+        box.agent("ready", {"page.html": "<html><body>cloudy</body></html>\n"}, updated_at=later(0))
+        box.start()
+        box.asked("ready to try")
+        assert times()[1:] == [("cloud-build", 1200, 2400)], times()
+        # A change wasn't in the plan's estimate. One that stops for a question isn't timed as a whole.
+        box.reply("ready to try", "make it bigger")
+        box.fires(3)
+        box.agent("question", body="Question: How big?")
+        box.reply("the cloud agent asks", "Very")
+        box.fires(4)
+        box.agent("ready", {"page.html": "<html><body>big</body></html>\n"})
+        box.asked("ready to try")
+        assert len(times()) == 2, times()
+
+
 def test_cloud_which_project_and_no():
     """No repo in the note: a model may pick one, and if it can't the user is asked. A no starts nothing."""
     with cloudbox(big=False, start=False) as box:
@@ -277,6 +328,30 @@ def test_cloud_which_project_and_no():
         assert "I'll ask about building it here" in box.reply("Start a cloud agent", "it's a small one")
         assert "Size: small" in open(box.queue).read()
         box.asked("It looks small. Shall I build it?")
+
+
+def test_cloud_not_for_what_is_built_in_a_project():
+    """The queue says somebody is on it: it isn't offered to an agent, and a question already asked is withdrawn (29 Dec 2026)."""
+    with cloudbox(start=False) as box:
+        box.big(nid="note-bbbbbbbb", title="Other thing")
+        text = open(box.queue).read()
+        first, second = text.split("### Other thing")
+        with open(box.queue, "w") as fh:
+            fh.write(first.replace("Size: large", "Size: large · In a project since 2026-03-02") + "### Other thing" + second)
+        box.start()
+        q = box.asked("Start a cloud agent")
+        time.sleep(1)
+        assert "Other thing" in q["asking"] and len(box.store.load()) == 1, box.store.load()
+        got, spoken = box.view()
+        assert {f["title"]: f["label"] for f in got["features"]}["Big thing"] == "Being built in a project since 2026-03-02", got
+        assert "Big thing, for My App: Being built in a project" in spoken, spoken
+        with open(box.queue, "w") as fh:
+            fh.write(text.replace("Size: large", "Size: large · In a project since 2026-03-02"))
+        box.until(lambda: box.store.get(q["id"])["status"] == "cancelled")
+        assert not box.builds() and not box.hub.fired
+        with open(box.queue, "w") as fh:       # and once it no longer is, it's asked about
+            fh.write(text)
+        box.asked("Big thing")
 
 
 def test_cloud_while_the_inbox_is_paused():

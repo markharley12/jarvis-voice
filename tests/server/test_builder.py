@@ -158,11 +158,13 @@ exit 0
         except FileNotFoundError:
             return {}
 
-    def calls(self):
+    def calls(self, planning=False):
+        """The build sessions' turns that write, or the ones that plan."""
         if not os.path.exists(self.path("calls.jsonl")):
             return []
         with open(self.path("calls.jsonl")) as fh:
-            return [c for c in map(json.loads, fh) if "BACKGROUND BUILD MODE" in str(c["argv"])]
+            return [c for c in map(json.loads, fh) if "BACKGROUND BUILD MODE" in str(c["argv"])
+                    and ('"minutes"' in str(c["argv"])) == planning]
 
     def page(self, path="/"):
         with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=10) as r:
@@ -294,8 +296,12 @@ print(json.dumps(waiting.progress(b)))"""
         box.reply("Shall I build it?", "yes")
         box.asked("ready to try")
         times = [json.loads(line) for line in open(box.path("build-times.jsonl"))]
-        assert [t["step"] for t in times] == ["writing", "checking", "reviewing", "trial"], times
+        assert [t["step"] for t in times] == ["planning", "writing", "checking", "reviewing", "trial"], times
         assert all(t["project"] == "my-app" and t["secs"] >= 0 for t in times)
+        assert [t["estimate"] for t in times] == [None, 300, None, None, None], times
+        planned = box.calls(planning=True)
+        assert len(planned) == 1 and planned[0]["argv"][planned[0]["argv"].index("--tools") + 1] == "Read,Glob,Grep", planned
+        assert "--resume" in box.calls()[0]["argv"], "it writes in the session that planned"
 
         def past(**steps):
             with open(box.path("build-times.jsonl"), "w") as fh:
@@ -304,12 +310,52 @@ print(json.dumps(waiting.progress(b)))"""
                 fh.write(json.dumps({"project": "another", "step": "trial", "secs": 3000}) + "\n{cut sho")
         past()
         step, steps, text = words(box, "checking", "30")
-        assert (step, steps) == (2, 4) and "running the project's checks. 5 min so far" in text and "no past build" in text, text
+        assert (step, steps) == (3, 5) and "running the project's checks. 5 min so far" in text and "no earlier times" in text, text
         past(writing=[300] * 4, checking=[120] * 4, reviewing=[60] * 4, trial=[60] * 4)
-        assert "roughly 2 to 5 min left if nothing needs fixing." in words(box, "checking", "30")[2], words(box, "checking", "30")
-        assert "taking longer than it usually does" in words(box, "checking", "400")[2]
+        assert "roughly 2 to 5 min left if nothing needs fixing, so ready by about " in words(box, "checking", "30")[2], words(box, "checking", "30")
+        assert "taking longer than expected" in words(box, "checking", "400")[2]
         step, _, text = words(box, "fixing", "30")
-        assert step == 1 and "fixing a problem, go 2 of 3" in text, text
+        assert step == 2 and "fixing a problem, go 2 of 3" in text, text
+
+
+def test_estimates():
+    """Claude's estimate times how far off the earlier ones were; without those, how long it took before."""
+    import estimates
+    folder = tempfile.mkdtemp(prefix="voice-test-times-")
+    old, estimates.TIMES_FILE = estimates.TIMES_FILE, os.path.join(folder, "times")
+    b, other = {"id": "b", "project": "my-app"}, {"id": "c", "project": "other"}
+    try:
+        assert estimates.expect("writing", None, estimates.past("my-app")) == (*estimates.GUESS["writing"], 0)
+        assert estimates.expect("writing", 600, estimates.past("my-app")) == (300, 1200, 0)
+        estimates.record(b, "writing", 200)                        # from before there were estimates
+        assert estimates.expect("writing", 600, estimates.past("my-app")) == (100, 400, 1)
+        for _ in range(4):                                         # it takes a quarter of what it says, in any project
+            estimates.record(other, "writing", 150, estimate=600)
+        assert estimates.expect("writing", 1600, estimates.past("my-app")) == (320, 500, 4)
+        assert estimates.expect("writing", None, estimates.past("my-app"))[2] == 1, "another project's times don't count"
+        for secs in (6000, 1):                                     # one of each that went oddly
+            estimates.record(other, "writing", secs, estimate=600)
+        low, high, n = estimates.expect("writing", 1600, estimates.past("my-app"))
+        assert n == 6 and 340 < low < 345 and 465 < high < 470, (low, high)
+        assert estimates.left(["writing", "trial"], 9999, "my-app", {"writing": 60})[0] is None
+        assert os.stat(estimates.TIMES_FILE).st_mode & 0o77 == 0
+    finally:
+        estimates.TIMES_FILE = old
+        shutil.rmtree(folder)
+    for text, mins in (("45", 45), ("40 min", 40), ("1.5 hours", 90), ("1 h 20 min", 80), ("40-60 minutes", 50), ("about 2 to 3 hours", 150),
+                       ("0", None), ("", None), ("a while", None), ("99999999", 1440)):
+        assert estimates.seconds_in(text) == (mins and mins * 60), text
+    for low, high, said in ((30, 50, "roughly 1 min"), (360, 660, "roughly 6 to 11 min"), (1500, 2820, "roughly 25 to 50 min"),
+                            (3000, 9000, "roughly 1 to 3 hours")):
+        assert estimates.words(low, high) == said, estimates.words(low, high)
+
+
+def test_builder_without_an_estimate():
+    """An estimate that makes no sense stops nothing."""
+    with builder("write page.html hello\ntakes nan") as box:
+        box.reply("Shall I build it?", "yes")
+        box.asked("ready to try")
+        assert box.builds()["note-aaaaaaaa"]["estimate"] is None and "hello" in box.page()
 
 
 def test_builder_trial_address_needs_root():

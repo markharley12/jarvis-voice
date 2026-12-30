@@ -224,7 +224,7 @@ readable only by you. That file keeps each note's text.
 ### Building small features
 
 Optional. For the projects you list, `server/builder.py` asks on the phone
-whether to build each small feature in the queue. On a yes it builds it, serves
+whether to build each small feature in the queue. On a yes it plans and builds it, serves
 a trial copy on your tailnet and asks again: *go live*, *drop it*, or what to
 change. *Undo it* takes a live one out again, until a later change builds on it; then the
 offer is withdrawn and **Waiting** says why. It never pushes. Its commits use the
@@ -276,7 +276,8 @@ Ask in either of two ways:
   address, a home folder or an address on your own network in it is pointed out;
   a key stops it.
 
-A repo that isn't set up keeps its feature in the queue. After that you hear from it
+Add `In a project since 2026-03-02` to an entry's `Size:` line if it's already being
+built somewhere else, and Jarvis won't ask about it. A repo that isn't set up keeps its feature in the queue. After that you hear from it
 by phone question: the plan, a question the agent can't settle, "ready to try",
 or that it has gone quiet. **Waiting** shows how far it is, and a tap opens the
 running session, the pull request or the trial. "How are my agents?" reads it out.
@@ -330,9 +331,9 @@ them you look at the pull request on GitHub instead.
 The **Waiting** button on the app's main screen shows how many phone questions
 need an answer. Tapping it lists the questions (tap one to answer), each queued
 feature and how far it has got, and the notes. A feature that's ready to try
-opens its trial with a tap. One being built shows which of its four steps it's
-on, how long it has been going and roughly how long is left, worked out from
-how long past builds in that project took. The list keeps itself up to date
+opens its trial with a tap. One being built shows which of its five steps it's
+on, how long it has been going, roughly how long is left and
+[when it should be ready](#how-long-it-will-take). The list keeps itself up to date
 while it's open. **Check inbox** reads the inbox straight away
 instead of waiting for the hourly check. The **Inbox** switch at the top
 [pauses both](#inbox).
@@ -340,6 +341,25 @@ instead of waiting for the hourly check. The **Inbox** switch at the top
 With the computer off, the questions still come from the phone's own copy and
 can be answered. The rest is the last list the phone fetched, with its time.
 The server's side is `server/waiting.py`, at `GET /voice/api/waiting`.
+
+### How long it will take
+
+Claude estimates each piece of work when it plans it. A build on your computer
+starts with a short planning turn that can only read. A cloud agent puts its
+estimate in the plan, so you hear it before you say "go". **Waiting** and "how are
+my agents?" then say how long is left and by what time it should be ready.
+
+- The estimate is corrected by how long earlier work really took: if Claude usually
+  needs half the time it says, the next estimate is halved. The more there is to
+  compare with, the narrower the range. With fewer than three it says it's a guess.
+- Steps nobody estimates, such as the project's checks, go by how long they took before.
+- It assumes nothing needs fixing. What overruns is said to be taking longer than expected.
+- Notes handed to another app aren't covered: that app says how far it is.
+
+The times are in `build-times.jsonl` in the state folder. All of it is in
+`server/estimates.py`. A repo you set up for cloud agents before this existed needs
+the new instructions pasted into its task on claude.ai (`cloud.PROMPT`). Until then
+its time left goes by earlier agents alone.
 
 ### Handing a note to an app
 

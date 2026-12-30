@@ -10,7 +10,8 @@ assembleDebug, without -Pphone).
 
   1. the button counts the questions that need an answer
   2. it lists questions, features with how far each has got, and notes
-     and what a running build is doing, which keeps itself up to date
+     and what a running build and a cloud agent are doing and when they should
+     be ready, which keeps itself up to date
   3. a question can be answered there, and the count goes down
   4. with the PC off: the last list, when it's from, and an answer is kept
   5. the PC comes back: the answer is sent
@@ -62,6 +63,13 @@ def building(step, began, since):
             "progress": {"step": step, "go": 0, "since": time.time() - since}}
 
 
+def agent(kind, gone, estimate):
+    """A cloud agent's run that began [gone] seconds ago."""
+    return {"title": "Works offline", "project": "my-app", "stage": "cloud-working", "text": "", "cloud": True, "key": "k", "ref": "r",
+            "kind": kind, "round": 2, "fired_at": time.time() - gone, "started_at": time.time() - gone, "estimate": estimate,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
+
+
 def fill(pc, trial):
     """Give the throwaway server a queue, a build that's ready to try, and two notes."""
     at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
@@ -77,7 +85,8 @@ def fill(pc, trial):
             "title": "Dark mode", "project": "my-app", "stage": "ready", "updated_at": at, "text": ""},
             "note-cccccccc": building("checking", 330, 40)}},
         "build-times.jsonl": "".join(json.dumps({"project": "my-app", "step": s, "secs": n}) + "\n" for s, n in (
-            ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))),
+            ("writing", 280), ("checking", 130), ("reviewing", 40), ("trial", 50))) + "".join(json.dumps(
+                {"project": "my-app", "step": "cloud-build", "secs": n, "estimate": 3600}) + "\n" for n in (2000, 2300, 2500, 2700)),
         "inbox.json": {"version": 1, "notes": {"n1": note("How tides work", "course", "sent", "writing the lessons"),
                                                "n2": note("Shed shelves", "idea", "kept")}},
     }
@@ -92,6 +101,14 @@ def button():
     """The Waiting button's label."""
     return next((n.get("text") for n in ui.dump().iter("node") if n.get("package") == PKG
                  and (n.get("content-desc") or "").startswith("Waiting") and n.get("class", "").endswith("Button")), None)
+
+
+def scroll(down=True):
+    """Move the list half a screen."""
+    w, h = map(int, sh("wm size").split()[-1].split("x"))
+    ends = (h * 3 // 4, h // 4) if down else (h // 3, h * 5 // 6)
+    sh("input swipe %d %d %d %d 600" % (w // 2, ends[0], w // 2, ends[1]))
+    time.sleep(2)
 
 
 def main():
@@ -122,19 +139,26 @@ def main():
         ui.wait_text("Ready to try")
         seen = ui.screen_text()
         ui.shot("w2-list")
+        scroll()                                         # the notes can be below the edge of the screen
+        seen += ui.screen_text()
+        scroll(down=False)
         check("questions, features and notes are listed", all(w in seen for w in (
             "Is the shed roof fixed?", "What did the timber cost?", "Dark mode", "My App · Ready to try", "Works offline",
             "Large, for a Claude project", "How tides work", "writing the lessons")), seen)
 
-        check("a running build shows its step and the time left", "Step 2 of 4: running the project's checks" in seen
-              and "min left if nothing needs fixing (a guess: 1 past build to go on)" in seen, seen)
+        check("a running build shows its step and the time left", "Step 3 of 5: running the project's checks" in seen
+              and "min left if nothing needs fixing, so ready by about" in seen and "(a guess: 1 earlier time to go on)" in seen, seen)
         path = os.path.join(pc.state, "builds.json")
         with open(path) as fh:
             data = json.load(fh)
         data["builds"]["note-cccccccc"] = building("reviewing", 420, 5)
+        data["builds"]["note-bbbbbbbb"] = agent("build", 730, 3600)        # its large one has gone to an agent
         with open(path, "w") as fh:
             json.dump(data, fh)
-        check("it moves on by itself while the list is open", ui.wait_text("Step 3 of 4", 15), ui.screen_text())
+        check("it moves on by itself while the list is open", ui.wait_text("Step 4 of 5", 15), ui.screen_text())
+        seen = ui.screen_text()
+        check("a cloud agent shows how long is left, and until when", "A cloud agent is building it, 1" in seen
+              and "min left, so ready by about" in seen, seen)
         ui.shot("w2-moved-on")
 
         ui.tap_text("Is the shed roof fixed?")
@@ -183,7 +207,7 @@ def main():
         ui.tap_text("Check inbox")
         check("Check inbox says it's paused", ui.wait_text("The inbox is paused", 15), ui.screen_text()[:200])
         ui.tap(ui.find(ui.dump(), **{"content-desc": "Inbox", "package": PKG}))
-        ok = qs.wait(lambda: "The inbox is paused" not in ui.screen_text() and "Waiting for My Courses" in ui.screen_text(), 20)
+        ok = qs.wait(lambda: "Nothing new in the inbox" in ui.screen_text(), 20)       # what a check says when it has run
         check("switched back on, it checks at once", ok is not None and "Checks for new notes" in ui.screen_text() and not os.path.exists(mark),
               ui.screen_text()[:200])
         ui.tap_text("Dark mode")
